@@ -1,7 +1,6 @@
 import io
-import math
 import re
-from datetime import date, datetime
+from datetime import date
 
 import openpyxl
 import pandas as pd
@@ -87,7 +86,7 @@ def make_inr_words_excel_formula(cell_ref: str) -> str:
 
 
 # ==============================================================================
-# SAMPLE DATA (PRE-LOADED FOR INSTANT DEMO & TEMPLATE)
+# SAMPLE DATA (PRE-LOADED FOR INSTANT DEMO & OFFLINE TEMPLATE)
 # ==============================================================================
 def get_sample_dataframes():
     sales_rows = [
@@ -140,6 +139,10 @@ def get_sample_dataframes():
         "Challan No.", "Vehicle No.", "Material / Metal", "HSN Code",
         "Qty (Ton)", "Rate (₹/Ton)", "Royalty Brass"
     ])
+    # Convert date columns to proper pandas datetime (prevents .dt AttributeError!)
+    df_sales["Invoice Date"] = pd.to_datetime(df_sales["Invoice Date"], errors="coerce")
+    df_sales["Dispatch Date"] = pd.to_datetime(df_sales["Dispatch Date"], errors="coerce")
+
     df_party = pd.DataFrame([
         (
             "DARSHANA ENTERPRISES",
@@ -193,7 +196,6 @@ def normalize_sales_df(df_raw: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing required columns in Sales sheet: {', '.join(missing)}")
 
-    # Ensure optional columns exist
     for opt, default_val in [
         ("Invoice Date", pd.NaT),
         ("Dispatch Date", pd.NaT),
@@ -914,9 +916,8 @@ def build_automated_excel(
 # STREAMLIT UI
 # ==============================================================================
 st.title("🧾 Auto Tax Invoice Generator (2 Client Formats)")
-st.caption("Master Sales Excel upload karein → Invoice No. select karein → Live preview dekhein → Formula-driven Excel download karein.")
+st.caption("Offline Master Excel download karein → Apna data update karein → Offline ya Streamlit dono par invoice generate karein.")
 
-# Sidebar: Seller & Tax Configuration
 with st.sidebar:
     st.header("⚙️ Company & Tax Settings")
     seller_cfg = {
@@ -936,7 +937,29 @@ with st.sidebar:
     sgst_pct = col_t2.number_input("SGST (%)", min_value=0.0, max_value=28.0, value=2.5, step=0.5)
 
     st.divider()
-    st.subheader("📥 Data Source")
+    st.subheader("📄 Offline Master Excel")
+    sample_sales_dl, sample_party_dl = get_sample_dataframes()
+    offline_template_bytes = build_automated_excel(
+        df_sales=sample_sales_dl,
+        df_party=sample_party_dl,
+        selected_inv_f1=115,
+        selected_inv_f2=114,
+        seller=seller_cfg,
+        cgst_rate=cgst_pct,
+        sgst_rate=sgst_pct,
+        include_f1=True,
+        include_f2=True,
+    )
+    st.download_button(
+        label="⬇️ Download Offline Excel Master",
+        data=offline_template_bytes,
+        file_name="Saikrupa_Offline_Invoice_Master.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+
+    st.divider()
+    st.subheader("📥 Upload Updated Excel")
     uploaded = st.file_uploader("Upload Sales Master Excel (.xlsx)", type=["xlsx"])
     use_sample = st.checkbox("Use Pre-loaded Sample Data (Inv 114, 115, 116)", value=(uploaded is None))
 
@@ -948,7 +971,7 @@ try:
     else:
         df_sales, df_party = get_sample_dataframes()
         if uploaded is None:
-            st.info("Showing pre-loaded sample data (Invoices 114, 115, 116). Apna Excel file sidebar se upload kar sakte hain.")
+            st.info("Showing sample data (Invoices 114, 115, 116). Sidebar se Offline Excel Master download karke apna data update karein.")
 except Exception as exc:
     st.error(f"Excel read error: {exc}")
     st.stop()
@@ -979,9 +1002,9 @@ inv_df = df_sales[df_sales["Invoice No."] == selected_inv].copy()
 inv_df["Amount (₹)"] = (inv_df["Qty (Ton)"] * inv_df["Rate (₹/Ton)"]).round(2)
 
 party_name = str(inv_df["Party Name"].iloc[0])
-inv_date = inv_df["Invoice Date"].iloc[0]
+inv_date = pd.to_datetime(inv_df["Invoice Date"].iloc[0], errors="coerce")
 inv_date_str = inv_date.strftime("%d/%m/%Y") if pd.notna(inv_date) else "-"
-valid_disp_dates = inv_df["Dispatch Date"].dropna()
+valid_disp_dates = pd.to_datetime(inv_df["Dispatch Date"], errors="coerce").dropna()
 period_str = (
     f"{valid_disp_dates.min().strftime('%d-%b-%Y')} to {valid_disp_dates.max().strftime('%d-%b-%Y')}"
     if not valid_disp_dates.empty else "-"
@@ -991,7 +1014,6 @@ party_match = df_party[df_party["Party Name"].astype(str).str.strip().str.upper(
 party_addr = str(party_match["Billing Address"].iloc[0]) if not party_match.empty else "-"
 party_gst = str(party_match["GSTIN / PAN"].iloc[0]) if not party_match.empty else "-"
 
-# Consolidated Grouping (Unique Product + Rate!)
 grouped = (
     inv_df.groupby(["Material / Metal", "HSN Code", "Rate (₹/Ton)"], sort=False, as_index=False)
     .agg(Trips=("Qty (Ton)", "count"), Total_Qty=("Qty (Ton)", "sum"), Amount=("Amount (₹)", "sum"))
@@ -1015,7 +1037,6 @@ m4.metric("Grand Total", f"₹ {grand_total:,.2f}")
 
 st.divider()
 
-# Live Preview Section
 st.markdown(f"**Billed To:** {party_name} &nbsp;|&nbsp; **GSTIN:** `{party_gst}` &nbsp;|&nbsp; **Invoice Date:** `{inv_date_str}` &nbsp;|&nbsp; **Period:** `{period_str}`")
 st.caption(f"Address: {party_addr}")
 
@@ -1030,16 +1051,15 @@ if format_choice == "Format 1: Consolidated + Dispatch":
     st.subheader("2️⃣ Trip-Wise Dispatch & Challan Details")
     disp_trips = inv_df[["Dispatch Date", "Challan No.", "Vehicle No.", "Material / Metal", "Qty (Ton)", "Royalty Brass"]].copy()
     disp_trips.insert(0, "Sr.", range(1, len(disp_trips) + 1))
-    disp_trips["Dispatch Date"] = disp_trips["Dispatch Date"].dt.strftime("%d-%b-%y")
+    disp_trips["Dispatch Date"] = pd.to_datetime(disp_trips["Dispatch Date"], errors="coerce").dt.strftime("%d-%b-%y").fillna("")
     st.dataframe(disp_trips, use_container_width=True, hide_index=True)
 else:
     st.subheader("📋 Trip-Wise Detailed Tax Invoice")
     disp_f2 = inv_df[["Dispatch Date", "Vehicle No.", "Challan No.", "Material / Metal", "Qty (Ton)", "Rate (₹/Ton)", "Amount (₹)"]].copy()
     disp_f2.insert(0, "Sr.", range(1, len(disp_f2) + 1))
-    disp_f2["Dispatch Date"] = disp_f2["Dispatch Date"].dt.strftime("%d-%b-%y")
+    disp_f2["Dispatch Date"] = pd.to_datetime(disp_f2["Dispatch Date"], errors="coerce").dt.strftime("%d-%b-%y").fillna("")
     st.dataframe(disp_f2, use_container_width=True, hide_index=True)
 
-# Tax Summary Box
 t_col1, t_col2 = st.columns([3, 2])
 with t_col1:
     st.info(f"**Amount in Words:** {words_str}")
@@ -1053,7 +1073,6 @@ with t_col2:
     ], columns=["Particulars", "Amount"])
     st.table(tax_summary_df)
 
-# Download Formula-Driven Excel
 st.divider()
 inc_f1 = export_mode in ("Both Formats (2 Sheets)", "Format 1 Only")
 inc_f2 = export_mode in ("Both Formats (2 Sheets)", "Format 2 Only")
