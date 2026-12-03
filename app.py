@@ -11,7 +11,6 @@ from typing import Dict, List, Optional, Tuple
 
 import gdown
 import openpyxl
-from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableColumn, TableFormula, TableStyleInfo
@@ -21,7 +20,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Auto Amount-in-Words • Fixed 20-Row Single-Page Fit (40 Trips) • 50-50 Split • 10,000 Rows Auto-Fill Table")
+st.caption("Full Grid Borders • Auto Amount-in-Words • Fixed 20-Row Single-Page Fit (40 Trips) • 10,000 Rows Auto-Fill Table")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -660,8 +659,8 @@ def automate_single_page_tax_invoice(
 ):
     """
     - Fixed 20 rows (40 trips capacity) in Master mode; exact rows (capped at 20) in Single Invoice mode
+    - Keeps clean grid borders on all rows/columns (no blank white gap)
     - 50-50 split between Left & Right tables
-    - Auto-hides borders on blank rows via Conditional Formatting
     - Auto Amount-in-Words (Pure Excel Formula, No VBA)
     - Enforces 1-Page Fit-to-Page print setup
     """
@@ -716,7 +715,6 @@ def automate_single_page_tax_invoice(
             )
 
     num_dispatch_rows = curr_dispatch_rows + extra_rows
-    end_disp_row = 25 + num_dispatch_rows
     f_row = curr_footer_row + extra_rows
 
     # Single-Page Fit-to-Page Print Setup & widen Amount columns
@@ -809,18 +807,6 @@ def automate_single_page_tax_invoice(
         ws_inv[f"N{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"N{row}"].number_format = "#,##0.00"
         ws_inv[f"O{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
-
-    # Auto-Hide Borders & Fill on Blank Dispatch Rows using Conditional Formatting
-    no_border = Border(left=Side(style=None), right=Side(style=None), top=Side(style=None), bottom=Side(style=None))
-    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-    ws_inv.conditional_formatting.add(
-        f"A26:G{end_disp_row}",
-        FormulaRule(formula=['$A26=""'], border=no_border, fill=white_fill),
-    )
-    ws_inv.conditional_formatting.add(
-        f"I26:O{end_disp_row}",
-        FormulaRule(formula=['$I26=""'], border=no_border, fill=white_fill),
-    )
 
     # Auto GST, Grand Total & Amount in Words at shifted footer rows
     state_lookup = 'LOWER(TRIM(IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"Maharashtra")))'
