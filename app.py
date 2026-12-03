@@ -1,1099 +1,1080 @@
 import io
+import math
+import os
 import re
-from datetime import date
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import copy
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
+import gdown
 import openpyxl
-import pandas as pd
-import streamlit as st
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.worksheet.table import Table, TableColumn, TableFormula, TableStyleInfo
+import pandas as pd
+from pypdf import PdfReader
+import streamlit as st
 
-# ==============================================================================
-# PAGE CONFIG
-# ==============================================================================
-st.set_page_config(
-    page_title="Auto Tax Invoice Generator (2 Formats)",
-    page_icon="🧾",
-    layout="wide",
+st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
+st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
+st.caption("Auto-Expanding Trip Dispatch (40–100+ Trips) • 10,000 Rows Table with Auto-Fill on Insert • Zero #REF! Errors")
+
+DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
+
+DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
+MONTH_YR_PAT = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[-\s/]?\d{2,4}\b"
+NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
+VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
+METAL_PAT = (
+    r"\b(?:"
+    r"\d{1,2}\s*MM(?:\s*(?:METAL|AGGREGATE|KAPCHI|GRIT))?"
+    r"|C\.?\s*SAND|M\.?\s*SAND|R\.?\s*SAND|P\.?\s*SAND"
+    r"|CRUSH(?:ED)?\s*SAND|WASH(?:ED)?\s*SAND|RIVER\s*SAND|PLASTER\s*SAND"
+    r"|G\.?\s*S\.?\s*B\.?|W\.?\s*M\.?\s*M\.?"
+    r"|STONE\s*DUST|CRUSH\s*DUST|DUST"
+    r"|RUBBLE|MURUM|KAPCHI|SOLING|BOULDER|WATER|METAL|AGGREGATE"
+    r")\b"
 )
 
-# ==============================================================================
-# INDIAN NUMBER TO WORDS (PYTHON + EXCEL FORMULA)
-# ==============================================================================
-ONES = [
-    "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
-    "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
-    "Seventeen", "Eighteen", "Nineteen"
+SALES_COLUMNS = [
+    "Invoice No.",
+    "Invoice Date",
+    "Party Name",
+    "Dispatch Date",
+    "Challan No.",
+    "Vehicle No.",
+    "Material / Metal",
+    "HSN Code",
+    "Qty (Ton)",
+    "Rate (₹/Ton)",
+    "Royalty Brass",
+    "Taxable Amount (₹)",
+    "Remarks",
 ]
-TENS = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+
+PARTY_COLUMNS = [
+    "Party Name",
+    "Billing Address",
+    "Shipping Address",
+    "GSTIN / PAN",
+    "State",
+    "State Code",
+]
+
+MISSING_COLUMNS = ["Missing / Expected Bill No", "Status", "PDF Printed Bill No", "Party Name", "Source File"]
 
 
-def two_digit_words(n: int) -> str:
-    if n == 0:
+def parse_date_obj(raw) -> Optional[datetime]:
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        return None
+    if isinstance(raw, datetime):
+        return raw
+    s = str(raw).strip().replace(".", "-").replace("/", "-")
+    if not s or s.lower() == "nan":
+        return None
+    for fmt in ("%d-%m-%Y", "%d-%m-%y", "%d-%b-%y", "%d-%b-%Y", "%d-%B-%y", "%d-%B-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def format_date_str(dt: Optional[datetime]) -> str:
+    return dt.strftime("%d-%b-%Y") if isinstance(dt, datetime) else ""
+
+
+def normalize_state(state_str: str) -> str:
+    if not state_str:
         return ""
-    if n < 20:
-        return ONES[n]
-    return (TENS[n // 10] + (" " + ONES[n % 10] if n % 10 else "")).strip()
+    cleaned = re.sub(r"[^a-zA-Z\s]", "", state_str).strip()
+    return "Maharashtra" if "maharas" in cleaned.lower() else cleaned.title()
 
 
-def number_to_inr_words(amount: float) -> str:
-    n = int(round(amount))
-    if n <= 0:
-        return "Rupees Zero Only"
-    parts = []
-    cr = n // 10000000
-    lk = (n // 100000) % 100
-    th = (n // 1000) % 100
-    hu = (n // 100) % 10
-    rm = n % 100
-    if cr:
-        parts.append(f"{two_digit_words(cr)} Crore")
-    if lk:
-        parts.append(f"{two_digit_words(lk)} Lakh")
-    if th:
-        parts.append(f"{two_digit_words(th)} Thousand")
-    if hu:
-        parts.append(f"{ONES[hu]} Hundred")
-    if rm:
-        parts.append(two_digit_words(rm))
-    return "Rupees " + " ".join(parts) + " Only"
+def normalize_metal(metal_str: str) -> str:
+    if not metal_str:
+        return ""
+    m = re.sub(r"\s+", " ", metal_str.strip().upper())
+    m = re.sub(r"^(\d+)\s*MM$", r"\1 MM", m)
+    m = re.sub(r"^C\.?\s*SAND$", "C. SAND", m)
+    m = re.sub(r"^M\.?\s*SAND$", "M. SAND", m)
+    m = re.sub(r"^R\.?\s*SAND$", "R. SAND", m)
+    m = re.sub(r"^G\.?\s*S\.?\s*B\.?$", "GSB", m)
+    return m
 
 
-def make_inr_words_excel_formula(cell_ref: str) -> str:
-    def two_digit_f(expr: str) -> str:
-        ones_str = '"","One","Two","Three","Four","Five","Six","Seven","Eight","Nine","Ten","Eleven","Twelve","Thirteen","Fourteen","Fifteen","Sixteen","Seventeen","Eighteen","Nineteen"'
-        tens_str = '"","","Twenty","Thirty","Forty","Fifty","Sixty","Seventy","Eighty","Ninety"'
-        return (
-            f'IF({expr}=0,"",IF({expr}<20,CHOOSE({expr}+1,{ones_str}),'
-            f'CHOOSE(INT({expr}/10)+1,{tens_str})&IF(MOD({expr},10)>0," "&CHOOSE(MOD({expr},10)+1,{ones_str}),"")))'
-        )
-
-    n = f"INT(ROUND({cell_ref},0))"
-    cr = f"INT({n}/10000000)"
-    lk = f"MOD(INT({n}/100000),100)"
-    th = f"MOD(INT({n}/1000),100)"
-    hu = f"MOD(INT({n}/100),10)"
-    rm = f"MOD({n},100)"
-    parts = (
-        f'IF({cr}>0,{two_digit_f(cr)}&" Crore ","")&'
-        f'IF({lk}>0,{two_digit_f(lk)}&" Lakh ","")&'
-        f'IF({th}>0,{two_digit_f(th)}&" Thousand ","")&'
-        f'IF({hu}>0,{two_digit_f(hu)}&" Hundred ","")&'
-        f'IF({rm}>0,{two_digit_f(rm)},"")'
-    )
-    return f'=IF({cell_ref}<=0,"","Rupees "&TRIM({parts})&" Only")'
+def to_float(val: str) -> float:
+    return float(str(val).replace(",", "").strip())
 
 
-# ==============================================================================
-# SAMPLE DATA (PRE-LOADED FOR INSTANT DEMO & OFFLINE TEMPLATE)
-# ==============================================================================
-def get_sample_dataframes():
-    sales_rows = [
-        # Invoice 115 - Darshana Enterprises (22 trips)
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,26), 488, "MH04 HD 3945", "10 MM", "2517", 29.17, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,26), 493, "MH04 KF 9822", "C. SAND", "2517", 39.61, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,26), 495, "MH04 MH 0777", "C. SAND", "2517", 37.58, 520.00, 4),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,26), 496, "MH04 KF 9822", "C. SAND", "2517", 39.38, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,27), 601, "MH04 MH 0777", "C. SAND", "2517", 36.38, 520.00, 4),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,27), 603, "MH04 MR 0077", "C. SAND", "2517", 48.69, 520.00, 6),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,27), 607, "MH04 KF 9822", "C. SAND", "2517", 38.21, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,27), 609, "MH04 MR 0077", "C. SAND", "2517", 50.52, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,28), 617, "MH04 KF 9822", "C. SAND", "2517", 39.15, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,28), 620, "MH04 MH 0777", "C. SAND", "2517", 37.21, 520.00, 4),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,28), 621, "MH04 MR 0077", "10 MM", "2517", 46.80, 420.00, 6),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,28), 627, "MH04 MR 0077", "10 MM", "2517", 45.61, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,28), 630, "MH04 KF 9822", "C. SAND", "2517", 39.87, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,29), 639, "MH04 MH 0777", "C. SAND", "2517", 38.03, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,29), 638, "MH04 MR 0077", "10 MM", "2517", 47.23, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,29), 640, "MH04 MH 0777", "C. SAND", "2517", 36.21, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,29), 641, "MH04 MR 0077", "10 MM", "2517", 45.44, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,29), 642, "MH04 KF 9822", "C. SAND", "2517", 38.41, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,30), 643, "MH04 KF 9822", "C. SAND", "2517", 39.57, 520.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,30), 653, "MH04 MR 0077", "10 MM", "2517", 47.61, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,30), 656, "MH04 MH 0777", "20 MM", "2517", 36.30, 420.00, None),
-        (115, date(2026,11,30), "DARSHANA ENTERPRISES", date(2026,11,30), 657, "MH04 KF 9822", "C. SAND", "2517", 40.08, 520.00, None),
-        # Invoice 114 - Nishant Infra (13 trips)
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,23), 435, "KU 3900", "C. SAND", "2517", 35.15, 575.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,24), 451, "KU 3900", "20 MM", "2517", 31.70, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,24), 460, "KU 3900", "20 MM", "2517", 30.37, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,25), 479, "KU 3900", "20 MM", "2517", 29.95, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,25), 481, "KU 3900", "10 MM", "2517", 28.45, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,26), 492, "KU 3800", "C. SAND", "2517", 34.71, 575.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,26), 494, "KU 3800", "C. SAND", "2517", 34.20, 575.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,27), 606, "KU 3800", "20 MM", "2517", 28.63, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,27), 608, "KU 3800", "20 MM", "2517", 28.58, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,28), 615, "KU 3800", "10 MM", "2517", 29.59, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,28), 622, "KU 3800", "C. SAND", "2517", 34.80, 575.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,28), 623, "KU 3800", "10 MM", "2517", 29.16, 475.00, None),
-        (114, date(2026,11,30), "NISHANT INFRA PROJECTS PRIVATE LIMITED", date(2026,11,30), 660, "KU 3800", "20 MM", "2517", 29.06, 475.00, None),
-        # Demo Invoice 116 - Same product (10 MM) at 2 different rates
-        (116, date(2026,12,2), "DARSHANA ENTERPRISES", date(2026,12,1), 701, "MH04 HD 3945", "10 MM", "2517", 30.00, 420.00, 4),
-        (116, date(2026,12,2), "DARSHANA ENTERPRISES", date(2026,12,1), 702, "MH04 MR 0077", "10 MM", "2517", 45.50, 420.00, None),
-        (116, date(2026,12,2), "DARSHANA ENTERPRISES", date(2026,12,2), 705, "MH04 HD 3945", "10 MM", "2517", 32.25, 450.00, 4),
-        (116, date(2026,12,2), "DARSHANA ENTERPRISES", date(2026,12,2), 708, "MH04 MR 0077", "10 MM", "2517", 40.75, 450.00, 6),
-        (116, date(2026,12,2), "DARSHANA ENTERPRISES", date(2026,12,2), 710, "MH04 KF 9822", "C. SAND", "2517", 38.50, 520.00, None),
-    ]
-    df_sales = pd.DataFrame(sales_rows, columns=[
-        "Invoice No.", "Invoice Date", "Party Name", "Dispatch Date",
-        "Challan No.", "Vehicle No.", "Material / Metal", "HSN Code",
-        "Qty (Ton)", "Rate (₹/Ton)", "Royalty Brass"
-    ])
-    # Convert date columns to proper pandas datetime (prevents .dt AttributeError!)
-    df_sales["Invoice Date"] = pd.to_datetime(df_sales["Invoice Date"], errors="coerce")
-    df_sales["Dispatch Date"] = pd.to_datetime(df_sales["Dispatch Date"], errors="coerce")
-
-    df_party = pd.DataFrame([
-        (
-            "DARSHANA ENTERPRISES",
-            "Kashidham Building CHS LTD, Parsik Nagar, Kharegaon, Kalwa, Thane - 400605",
-            "Parsik Nagar, Kharegaon, Kalwa, Thane, Maharashtra - 400605",
-            "27JFQPB5527F1Z7", "Maharashtra", "27"
-        ),
-        (
-            "NISHANT INFRA PROJECTS PRIVATE LIMITED",
-            "H.No. 296, Nr. Gajanan Petrol Pump, Dapoda Village, Bhiwandi, Thane - 421302",
-            "Dapoda Village, Bhiwandi, Thane, Maharashtra - 421302",
-            "27AAFCN6039A1ZP", "Maharashtra", "27"
-        ),
-    ], columns=["Party Name", "Billing Address", "Shipping Address", "GSTIN / PAN", "State", "State Code"])
-    return df_sales, df_party
+def extract_bill_number_int(bill_no) -> Optional[int]:
+    digits = re.findall(r"\d+", str(bill_no))
+    return int(digits[-1]) if digits else None
 
 
-# ==============================================================================
-# AUTO-DETECT COLUMNS FROM UPLOADED EXCEL
-# ==============================================================================
-def normalize_sales_df(df_raw: pd.DataFrame) -> pd.DataFrame:
-    df = df_raw.copy()
-    col_map = {}
-    patterns = {
-        "Invoice No.": [r"inv.*no", r"bill.*no", r"invoice"],
-        "Invoice Date": [r"inv.*date", r"bill.*date"],
-        "Party Name": [r"party", r"client", r"customer"],
-        "Dispatch Date": [r"disp.*date", r"^date$", r"challan.*date"],
-        "Challan No.": [r"ch.*no", r"challan"],
-        "Vehicle No.": [r"veh"],
-        "Material / Metal": [r"material", r"metal", r"product", r"item"],
-        "HSN Code": [r"hsn"],
-        "Qty (Ton)": [r"qty", r"ton", r"weight"],
-        "Rate (₹/Ton)": [r"rate", r"price"],
-        "Royalty Brass": [r"roy"],
-    }
-    used = set()
-    for std_col, pats in patterns.items():
-        for orig in df.columns:
-            if orig in used:
-                continue
-            low = str(orig).strip().lower()
-            if any(re.search(p, low) for p in pats):
-                col_map[orig] = std_col
-                used.add(orig)
+def clean_invoice_no_val(bill_no):
+    if pd.isna(bill_no):
+        return ""
+    s = str(bill_no).strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        return int(float(s))
+    if s.isdigit():
+        return int(s)
+    return s
+
+
+def clean_challan_val(ch_no):
+    if ch_no is None or pd.isna(ch_no):
+        return None
+    s = str(ch_no).strip()
+    if not s or s.lower() == "nan":
+        return None
+    if re.fullmatch(r"\d+\.0+", s):
+        return int(float(s))
+    if s.isdigit():
+        return int(s)
+    return s
+
+
+def extract_filename_bill_int(filename: str) -> Optional[int]:
+    m = re.match(r"^\s*(\d+)", str(filename).strip())
+    return int(m.group(1)) if m else None
+
+
+def extract_header_dispatch_fallback(p1_lines: List[str]) -> Tuple[str, str, str]:
+    h_date, h_challan, h_veh = "", "", ""
+    for line in p1_lines[:25]:
+        if not h_challan:
+            m_ch = re.search(r"Challan\s*No\.?\s*[:\-]?\s*([A-Za-z0-9/\-]+)", line, re.IGNORECASE)
+            if m_ch and "attach" not in m_ch.group(1).lower():
+                h_challan = m_ch.group(1).strip()
+        if not h_date:
+            m_dt = re.search(r"Challan\s*Date\s*[:\-]?\s*(" + DATE_PAT + r")", line, re.IGNORECASE)
+            if m_dt:
+                h_date = m_dt.group(1).strip()
+        if not h_veh:
+            m_vh = re.search(r"Vehic(?:le|al)\s*No\.?\s*[:\-]?\s*(.+?)(?:\s{3,}|$)", line, re.IGNORECASE)
+            if m_vh and "attach" not in m_vh.group(1).lower():
+                val = m_vh.group(1).strip()
+                if val:
+                    h_veh = re.sub(r"\s+", " ", val.upper())
+    return h_date, h_challan, h_veh
+
+
+def extract_dispatch_fields_smart(text: str) -> Tuple[str, str, str, str]:
+    work = text.strip()
+
+    d_date = ""
+    m_dt = re.search(DATE_PAT, work)
+    if m_dt:
+        d_date = m_dt.group(0).strip()
+        work = (work[: m_dt.start()] + "  " + work[m_dt.end() :]).strip()
+
+    work = re.sub(MONTH_YR_PAT, "  ", work, flags=re.IGNORECASE).strip()
+
+    metal_raw = ""
+    m_met = re.search(METAL_PAT, work, re.IGNORECASE)
+    if m_met:
+        metal_raw = m_met.group(0).strip()
+        work = (work[: m_met.start()] + "  " + work[m_met.end() :]).strip()
+
+    veh_no = ""
+    m_vh = re.search(VEH_PAT, work, re.IGNORECASE)
+    if m_vh:
+        veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
+        work = (work[: m_vh.start()] + "  " + work[m_vh.end() :]).strip()
+
+    rem_tokens = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
+    challan_no = ""
+    extra_metal_parts = []
+
+    for tok in rem_tokens:
+        if re.fullmatch(r"\d+(?:[/\-]\d+)?", tok):
+            if not challan_no:
+                challan_no = tok
+        elif not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok) and len(tok) <= 14:
+            veh_no = re.sub(r"\s+", " ", tok.upper())
+        else:
+            extra_metal_parts.append(tok)
+
+    if not metal_raw and extra_metal_parts:
+        candidate = " ".join(extra_metal_parts).strip()
+        m_after = re.match(r"^(.+?[A-Za-z].*?)\s+(\d+)$", candidate)
+        m_before = re.match(r"^(\d+)\s+(.+?[A-Za-z].*)$", candidate)
+        if m_after and not challan_no:
+            metal_raw = m_after.group(1).strip()
+            challan_no = m_after.group(2).strip()
+        elif m_before and not challan_no:
+            challan_no = m_before.group(1).strip()
+            metal_raw = m_before.group(2).strip()
+        else:
+            metal_raw = candidate
+
+    return d_date, challan_no, veh_no, normalize_metal(metal_raw)
+
+
+def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tuple[List[dict], Optional[dict]]:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    if not reader.pages:
+        raise ValueError("PDF me koi page nahi mila.")
+
+    p1_text = reader.pages[0].extract_text(extraction_mode="layout") or ""
+    if not p1_text.strip():
+        raise ValueError("Is PDF me readable text nahi hai (scanned image PDF ho sakta hai).")
+
+    p1_lines = p1_text.splitlines()
+    hdr_date, hdr_challan, hdr_veh = extract_header_dispatch_fallback(p1_lines)
+
+    # 1. Bill No & Invoice Date
+    bill_no, inv_date_raw, bill_no_idx = "", "", None
+    for idx, line in enumerate(p1_lines):
+        if not bill_no:
+            m_bill = re.search(r"Bill\s*No\.?\s*[:\-]?\s*([A-Za-z0-9/\-]+)", line, re.IGNORECASE)
+            if m_bill:
+                bill_no, bill_no_idx = m_bill.group(1).strip(), idx
+        if not inv_date_raw:
+            m_date = re.search(r"Date\s*[:\-]?\s*(" + DATE_PAT + r")", line, re.IGNORECASE)
+            if m_date:
+                inv_date_raw = m_date.group(1).strip()
+    if not bill_no:
+        m_fn = re.match(r"^\s*(\d+)", source_filename)
+        if m_fn:
+            bill_no = m_fn.group(1)
+
+    inv_dt_obj = parse_date_obj(inv_date_raw)
+    inv_date_str = format_date_str(inv_dt_obj) or inv_date_raw
+
+    # 2. Party Details
+    bill_to_idx, gst_idx, ship_col = None, None, None
+    for idx, line in enumerate(p1_lines):
+        if bill_to_idx is None and re.search(r"Bill\s*To", line, re.IGNORECASE):
+            bill_to_idx = idx
+        if gst_idx is None and re.search(r"GST\s*NO", line, re.IGNORECASE):
+            gst_idx = idx
+            break
+    if bill_to_idx is None and bill_no_idx is not None:
+        bill_to_idx = bill_no_idx
+
+    bill_to_lines, shipping_lines = [], []
+    if bill_to_idx is not None and gst_idx is not None:
+        for line in p1_lines[bill_to_idx:gst_idx]:
+            m_ship = re.search(r"Shipping\s*Ad+ress?\s*[:\-]?", line, re.IGNORECASE)
+            if m_ship:
+                ship_col = m_ship.start()
+                after = line[m_ship.end():].strip()
+                if after:
+                    shipping_lines.append(after)
                 break
+        for line in p1_lines[bill_to_idx + 1 : gst_idx]:
+            if not line.strip():
+                continue
+            if ship_col is not None and len(line) > ship_col:
+                left_part = line[:ship_col].strip()
+                right_part = re.sub(r"^Shipping\s*Ad+ress?\s*[:\-]?\s*", "", line[ship_col:].strip(), flags=re.IGNORECASE).strip()
+                if left_part:
+                    bill_to_lines.append(left_part)
+                if right_part:
+                    shipping_lines.append(right_part)
+            else:
+                left_part = re.sub(r"Shipping\s*Ad+ress?\s*[:\-]?.*$", "", line, flags=re.IGNORECASE).strip()
+                if left_part:
+                    bill_to_lines.append(left_part)
 
-    df = df.rename(columns=col_map)
-    required = ["Invoice No.", "Party Name", "Material / Metal", "Qty (Ton)", "Rate (₹/Ton)"]
-    missing = [c for c in required if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing required columns in Sales sheet: {', '.join(missing)}")
+    party_name = bill_to_lines[0] if bill_to_lines else ""
+    billing_address = ", ".join(bill_to_lines[1:]) if len(bill_to_lines) > 1 else ""
+    shipping_address = ", ".join(shipping_lines) or billing_address
 
-    for opt, default_val in [
-        ("Invoice Date", pd.NaT),
-        ("Dispatch Date", pd.NaT),
-        ("Challan No.", ""),
-        ("Vehicle No.", ""),
-        ("HSN Code", "2517"),
-        ("Royalty Brass", None),
-    ]:
-        if opt not in df.columns:
-            df[opt] = default_val
+    # 3. GSTIN / PAN, State & State Code
+    gstin_pan, state = "", ""
+    if gst_idx is not None:
+        gst_line = p1_lines[gst_idx]
+        m_gstin = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]{1,3})\b", gst_line)
+        m_pan = re.search(r"\b([A-Z]{5}\d{4}[A-Z])\b", gst_line)
+        parts = re.split(r"\s{3,}", gst_line.strip())
+        if m_gstin:
+            gstin_pan = m_gstin.group(1).strip()
+        elif m_pan:
+            gstin_pan = m_pan.group(1).strip()
+        elif parts:
+            left_gst = re.sub(r"^GST\s*NO\.?\s*/?\s*PAN\s*NO\.?\s*[:\-]*\s*", "", parts[0], flags=re.IGNORECASE).strip()
+            gstin_pan = re.sub(r"^(?:GST|PAN)\s*No\.?\s*[:\-]*\s*", "", left_gst, flags=re.IGNORECASE).strip()
+        if len(parts) >= 2 and parts[-1].strip() != gstin_pan:
+            state = normalize_state(parts[-1].strip())
 
-    df = df.dropna(subset=["Invoice No."]).copy()
-    df["Invoice No."] = df["Invoice No."].apply(lambda x: int(x) if isinstance(x, float) and x.is_integer() else str(x).strip())
-    df["Qty (Ton)"] = pd.to_numeric(df["Qty (Ton)"], errors="coerce").fillna(0.0)
-    df["Rate (₹/Ton)"] = pd.to_numeric(df["Rate (₹/Ton)"], errors="coerce").fillna(0.0)
-    df["Invoice Date"] = pd.to_datetime(df["Invoice Date"], errors="coerce")
-    df["Dispatch Date"] = pd.to_datetime(df["Dispatch Date"], errors="coerce")
-    df["HSN Code"] = df["HSN Code"].fillna("2517").astype(str).str.replace(r"\.0$", "", regex=True)
-    df["Material / Metal"] = df["Material / Metal"].astype(str).str.strip()
-    df["Party Name"] = df["Party Name"].astype(str).str.strip()
-    return df[[
-        "Invoice No.", "Invoice Date", "Party Name", "Dispatch Date",
-        "Challan No.", "Vehicle No.", "Material / Metal", "HSN Code",
-        "Qty (Ton)", "Rate (₹/Ton)", "Royalty Brass"
-    ]]
+    state_code = ""
+    if re.match(r"^\d{2}[A-Z]{5}", gstin_pan):
+        state_code = gstin_pan[:2]
+    if not state and state_code == "27":
+        state = "Maharashtra"
+    if not state_code and state.lower() == "maharashtra":
+        state_code = "27"
 
+    party_record = None
+    if party_name:
+        party_record = {
+            "Party Name": party_name,
+            "Billing Address": billing_address,
+            "Shipping Address": shipping_address,
+            "GSTIN / PAN": gstin_pan,
+            "State": state,
+            "State Code": int(state_code) if state_code.isdigit() else state_code,
+        }
 
-def load_uploaded_excel(uploaded_file):
-    xls = pd.ExcelFile(uploaded_file)
-    sales_sheet = next((s for s in xls.sheet_names if "sale" in s.lower()), xls.sheet_names[0])
-    df_sales = normalize_sales_df(pd.read_excel(xls, sheet_name=sales_sheet))
+    # 4. HSN Code
+    hsn_code = ""
+    for line in p1_lines:
+        m_hsn = re.search(r"HSN\s*CODE\.?\s*[:\-]?\s*([0-9]+)", line, re.IGNORECASE)
+        if m_hsn:
+            hsn_code = m_hsn.group(1).strip()
+            break
 
-    party_sheet = next((s for s in xls.sheet_names if "party" in s.lower() or "client" in s.lower()), None)
-    if party_sheet:
-        df_party = pd.read_excel(xls, sheet_name=party_sheet).dropna(how="all")
+    # 5. Extract Page 1 Table Rows
+    tbl_start, tbl_end = None, None
+    for idx, line in enumerate(p1_lines):
+        if tbl_start is None and (
+            re.search(r"Product\s*Descriptions?", line, re.IGNORECASE)
+            or (re.search(r"VEHIC", line, re.IGNORECASE) and re.search(r"METAL", line, re.IGNORECASE))
+        ):
+            tbl_start = idx + 1
+        elif tbl_start is not None and (
+            re.search(r"HSN\s*CODE", line, re.IGNORECASE)
+            or re.search(r"Gross\s*Total", line, re.IGNORECASE)
+            or re.search(r"Amount\s*Chag?eable", line, re.IGNORECASE)
+        ):
+            tbl_end = idx
+            break
+
+    summary_rates: Dict[str, float] = {}
+    p1_dispatch_rows: List[dict] = []
+    p1_summary_rows: List[dict] = []
+
+    if tbl_start is not None:
+        for line in p1_lines[tbl_start : (tbl_end if tbl_end else len(p1_lines))]:
+            s = line.strip()
+            if not s or re.search(r"VEHIC|CH\.?\s*NO|METAL\s+TON", s, re.IGNORECASE):
+                continue
+
+            m_tail = re.match(rf"^(.+?)\s+({NUM_PAT})\s+({NUM_PAT})\s+({NUM_PAT})$", s)
+            if not m_tail:
+                continue
+
+            left_str, ton_s, rate_s, _ = m_tail.groups()
+            ton_val, rate_val = to_float(ton_s), to_float(rate_s)
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(left_str)
+
+            if not metal_norm:
+                continue
+            summary_rates[metal_norm] = rate_val
+
+            if d_date or veh_no or challan_no:
+                p1_dispatch_rows.append({
+                    "dispatch_date": d_date or hdr_date,
+                    "challan_no": challan_no or hdr_challan,
+                    "vehicle_no": veh_no or hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                })
+            else:
+                p1_summary_rows.append({
+                    "dispatch_date": hdr_date,
+                    "challan_no": hdr_challan,
+                    "vehicle_no": hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                })
+
+    # 6. Extract Page 2+ Challan / Dispatch Table (even if Date/Challan/Vehicle missing)
+    p2_dispatch_rows: List[dict] = []
+    for page in reader.pages[1:]:
+        p_text = page.extract_text(extraction_mode="layout") or ""
+        for line in p_text.splitlines():
+            s = line.strip()
+            if not s or re.search(r"Sr\.?\s*No|VEHIC|TOTAL|METAL\s+TON|PAGE|DATE\s+CH", s, re.IGNORECASE):
+                continue
+
+            m_ton_end = re.search(rf"\s+({NUM_PAT})$", s)
+            if not m_ton_end:
+                continue
+
+            ton_val = to_float(m_ton_end.group(1))
+            m_dt = re.search(DATE_PAT, s)
+
+            if m_dt and m_dt.start() < m_ton_end.start():
+                dispatch_slice = s[m_dt.start() : m_ton_end.start()].strip()
+            else:
+                dispatch_slice = re.sub(r"^\d+\s{2,}", "", s[: m_ton_end.start()].strip()).strip()
+
+            if not dispatch_slice:
+                continue
+
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(dispatch_slice)
+            if metal_norm or d_date or veh_no or challan_no:
+                p2_dispatch_rows.append({
+                    "dispatch_date": d_date,
+                    "challan_no": challan_no,
+                    "vehicle_no": veh_no,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": summary_rates.get(metal_norm, 0.0),
+                })
+
+    if p2_dispatch_rows:
+        final_trips = p2_dispatch_rows
+    elif p1_dispatch_rows:
+        final_trips = p1_summary_rows + p1_dispatch_rows
     else:
-        _, df_party = get_sample_dataframes()
-    return df_sales, df_party
+        final_trips = p1_summary_rows
+
+    inv_no_val = clean_invoice_no_val(bill_no)
+    rows = []
+    for t in final_trips:
+        ton = round(float(t["ton"]), 2)
+        rate = round(float(t["rate"]), 2)
+        d_dt = parse_date_obj(t["dispatch_date"])
+        rows.append({
+            "Invoice No.": inv_no_val,
+            "Invoice Date": inv_date_str,
+            "Party Name": party_name,
+            "Dispatch Date": format_date_str(d_dt) or t["dispatch_date"],
+            "Challan No.": clean_challan_val(t["challan_no"]),
+            "Vehicle No.": t["vehicle_no"],
+            "Material / Metal": t["metal_type"],
+            "HSN Code": hsn_code,
+            "Qty (Ton)": ton,
+            "Rate (₹/Ton)": rate,
+            "Royalty Brass": None,
+            "Taxable Amount (₹)": round(ton * rate, 2),
+            "Remarks": "",
+        })
+
+    if not rows:
+        rows.append({
+            "Invoice No.": inv_no_val,
+            "Invoice Date": inv_date_str,
+            "Party Name": party_name,
+            "Dispatch Date": "",
+            "Challan No.": None,
+            "Vehicle No.": "",
+            "Material / Metal": "",
+            "HSN Code": hsn_code,
+            "Qty (Ton)": 0.0,
+            "Rate (₹/Ton)": 0.0,
+            "Royalty Brass": None,
+            "Taxable Amount (₹)": 0.0,
+            "Remarks": "",
+        })
+
+    return rows, party_record
 
 
-# ==============================================================================
-# FORMULA-DRIVEN EXCEL GENERATOR (WITH EXCEL TABLES & INSERT-SAFE FORMULAS)
-# ==============================================================================
-def build_automated_excel(
-    df_sales: pd.DataFrame,
-    df_party: pd.DataFrame,
-    selected_inv_f1,
-    selected_inv_f2,
-    seller: dict,
-    cgst_rate: float,
-    sgst_rate: float,
-    include_f1: bool = True,
-    include_f2: bool = True,
+def download_from_gdrive(url: str) -> List[Tuple[str, bytes]]:
+    pdf_list = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = gdown.download(url=url.strip(), output=os.path.join(tmpdir, "downloaded_file"), quiet=True, fuzzy=True)
+        if not out_path or not os.path.exists(out_path):
+            raise ValueError("Google Drive se file download nahi ho payi. Check karein ki link 'Anyone with the link' par set hai.")
+        with open(out_path, "rb") as f:
+            raw_bytes = f.read()
+        if raw_bytes[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for zname in zf.namelist():
+                    if zname.lower().endswith(".pdf") and not zname.startswith("__MACOSX"):
+                        clean_name = zname.split("/")[-1]
+                        if clean_name:
+                            pdf_list.append((clean_name, zf.read(zname)))
+        elif raw_bytes[:4] == b"%PDF":
+            pdf_list.append((os.path.basename(out_path) + ".pdf", raw_bytes))
+        else:
+            raise ValueError("Downloaded file valid ZIP ya PDF nahi hai.")
+    return pdf_list
+
+
+def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
+    pdf_list = []
+    for f in uploaded_files:
+        name, raw_bytes = f.name, f.getvalue()
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for zname in zf.namelist():
+                    if zname.lower().endswith(".pdf") and not zname.startswith("__MACOSX"):
+                        clean_name = zname.split("/")[-1]
+                        if clean_name:
+                            pdf_list.append((clean_name, zf.read(zname)))
+        elif name.lower().endswith(".pdf"):
+            pdf_list.append((name, raw_bytes))
+    return pdf_list
+
+
+def sort_sales_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or "Invoice No." not in df.columns:
+        return df
+    sort_keys = df["Invoice No."].apply(lambda x: extract_bill_number_int(x) or 0)
+    return df.assign(_k=sort_keys).sort_values(by="_k", ascending=True, kind="mergesort").drop(columns=["_k"]).reset_index(drop=True)
+
+
+def process_pdf_batch(pdf_items: List[Tuple[str, bytes]], overwrite_duplicates: bool):
+    total_pdfs = len(pdf_items)
+    if total_pdfs == 0:
+        st.warning("Koi valid PDF file nahi mili.")
+        return
+
+    existing_bills = set()
+    if not st.session_state.sales_df.empty and "Invoice No." in st.session_state.sales_df.columns:
+        existing_bills = set(st.session_state.sales_df["Invoice No."].astype(str).str.strip())
+
+    new_sales, new_parties, new_skipped, skipped_files, error_files = [], [], [], [], []
+    added_bills = 0
+    progress_bar, status_text = st.progress(0), st.empty()
+
+    parsed_results = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(parse_pdf_for_auto_generator, fbytes, fname): fname for fname, fbytes in pdf_items}
+        for done_idx, future in enumerate(as_completed(futures), start=1):
+            fname = futures[future]
+            try:
+                s_rows, p_rec = future.result()
+                parsed_results.append((fname, s_rows, p_rec, None))
+            except Exception as e:
+                parsed_results.append((fname, None, None, str(e)))
+            progress_bar.progress(done_idx / total_pdfs)
+            status_text.text(f"Extracted {done_idx}/{total_pdfs} files...")
+
+    status_text.empty()
+    progress_bar.empty()
+    parsed_results.sort(key=lambda x: x[0])
+
+    for fname, s_rows, p_rec, err in parsed_results:
+        if err:
+            error_files.append(f"{fname}: {err}")
+            continue
+        if p_rec:
+            new_parties.append(p_rec)
+
+        bill_no_str = str(s_rows[0]["Invoice No."]).strip()
+        if bill_no_str in existing_bills and not overwrite_duplicates:
+            skipped_files.append(f"{fname} (Invoice No: {bill_no_str})")
+            fn_num = extract_filename_bill_int(fname)
+            new_skipped.append({
+                "Missing / Expected Bill No": f"{fn_num:02d}" if fn_num is not None else bill_no_str,
+                "Status": f"Duplicate/Wrong Bill No inside PDF (Printed: {bill_no_str})",
+                "PDF Printed Bill No": bill_no_str,
+                "Party Name": s_rows[0]["Party Name"],
+                "Source File": fname,
+            })
+        else:
+            if bill_no_str in existing_bills and overwrite_duplicates:
+                st.session_state.sales_df = st.session_state.sales_df[
+                    st.session_state.sales_df["Invoice No."].astype(str).str.strip() != bill_no_str
+                ]
+            new_sales.extend(s_rows)
+            existing_bills.add(bill_no_str)
+            added_bills += 1
+
+    if new_sales:
+        st.session_state.sales_df = sort_sales_df(
+            pd.concat([st.session_state.sales_df, pd.DataFrame(new_sales)], ignore_index=True)
+        )[SALES_COLUMNS]
+        st.success(f"✅ {added_bills} naye invoices ({len(new_sales)} trips) `Sales_Data` me add ho gaye!")
+
+    if new_parties:
+        combined_parties = pd.concat([st.session_state.party_df, pd.DataFrame(new_parties)], ignore_index=True)
+        combined_parties = combined_parties.drop_duplicates(subset=["Party Name"], keep="first").reset_index(drop=True)
+        st.session_state.party_df = combined_parties[PARTY_COLUMNS]
+
+    if new_skipped:
+        st.session_state.skipped_df = pd.concat(
+            [st.session_state.skipped_df, pd.DataFrame(new_skipped)], ignore_index=True
+        ).drop_duplicates(subset=["Source File"])[MISSING_COLUMNS]
+
+    if skipped_files:
+        st.info("⏭️ Duplicate/mismatch files skip kiye gaye: " + ", ".join(skipped_files))
+    if error_files:
+        with st.expander(f"⚠️ {len(error_files)} files me issue aaya"):
+            for err in error_files:
+                st.write(err)
+
+
+def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> pd.DataFrame:
+    if sales_df.empty or "Invoice No." not in sales_df.columns:
+        return pd.DataFrame(columns=MISSING_COLUMNS)
+    valid_nums = sales_df["Invoice No."].apply(extract_bill_number_int).dropna().astype(int).unique().tolist()
+    if not valid_nums:
+        return pd.DataFrame(columns=MISSING_COLUMNS)
+
+    existing_set = set(valid_nums)
+    start_num = 1 if min(valid_nums) > 1 else min(valid_nums)
+    missing_nums = [n for n in range(start_num, max(valid_nums) + 1) if n not in existing_set]
+
+    skip_map = {}
+    if not skipped_df.empty:
+        for _, r in skipped_df.iterrows():
+            exp_num = extract_bill_number_int(r.get("Missing / Expected Bill No", ""))
+            if exp_num is not None:
+                skip_map[exp_num] = r.to_dict()
+
+    out = []
+    for m in missing_nums:
+        if m in skip_map:
+            out.append(skip_map[m])
+        else:
+            out.append({
+                "Missing / Expected Bill No": f"{m:02d}",
+                "Status": "PDF Not Uploaded",
+                "PDF Printed Bill No": "",
+                "Party Name": "",
+                "Source File": "",
+            })
+    return pd.DataFrame(out)[MISSING_COLUMNS] if out else pd.DataFrame(columns=MISSING_COLUMNS)
+
+
+def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22):
+    """
+    Auto-expands Trip-Wise Dispatch rows dynamically (minimum 20 rows = 40 trips,
+    and expands further if any invoice has 40, 60, 80+ trips) and shifts footer merges cleanly.
+    """
+    R = max(max_sales_row, 10005)
+    yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+    # Dynamically detect where the footer currently starts (works even if re-uploading an expanded file)
+    curr_footer_row = 38
+    for r_scan in range(26, ws_inv.max_row + 1):
+        val_a = str(ws_inv.cell(r_scan, 1).value or "").upper()
+        if "TOTAL AMOUNT CHARGEABLE" in val_a:
+            curr_footer_row = r_scan
+            break
+
+    curr_dispatch_rows = max(11, curr_footer_row - 27)  # Row 26 to (curr_footer_row - 2)
+    last_disp_row = 25 + curr_dispatch_rows             # Normally Row 36
+    needed_rows = max(20, math.ceil(max_trips_in_data / 2) + 5)  # Min 40 trips capacity
+    extra_rows = max(0, needed_rows - curr_dispatch_rows)
+
+    if extra_rows > 0:
+        insert_at = last_disp_row + 1  # Normally Row 37
+        footer_merges = [
+            (m.min_row, m.min_col, m.max_row, m.max_col)
+            for m in list(ws_inv.merged_cells.ranges)
+            if m.min_row >= insert_at
+        ]
+        for min_r, min_c, max_r, max_c in footer_merges:
+            ws_inv.unmerge_cells(start_row=min_r, start_column=min_c, end_row=max_r, end_column=max_c)
+
+        ws_inv.insert_rows(insert_at, amount=extra_rows)
+
+        src_height = ws_inv.row_dimensions[last_disp_row].height
+        for new_r in range(insert_at, insert_at + extra_rows):
+            if src_height:
+                ws_inv.row_dimensions[new_r].height = src_height
+            for c in range(1, 16):
+                src_cell = ws_inv.cell(row=last_disp_row, column=c)
+                dst_cell = ws_inv.cell(row=new_r, column=c)
+                if src_cell.has_style:
+                    dst_cell.font = copy(src_cell.font)
+                    dst_cell.border = copy(src_cell.border)
+                    dst_cell.fill = copy(src_cell.fill)
+                    dst_cell.alignment = copy(src_cell.alignment)
+                    dst_cell.number_format = src_cell.number_format
+
+        for min_r, min_c, max_r, max_c in footer_merges:
+            ws_inv.merge_cells(
+                start_row=min_r + extra_rows,
+                start_column=min_c,
+                end_row=max_r + extra_rows,
+                end_column=max_c,
+            )
+
+    num_dispatch_rows = curr_dispatch_rows + extra_rows
+    f_row = curr_footer_row + extra_rows
+
+    # Update Print Area so expanded invoice prints cleanly
+    ws_inv.print_area = f"A1:O{f_row + 10}"
+
+    # Input Cell L7 (Invoice No.)
+    ws_inv["L7"] = first_inv_no
+    ws_inv["L7"].fill = yellow_fill
+    ws_inv["L7"].font = Font(name="Calibri", size=12, bold=True, color="000000")
+
+    # Party Details (A7, A8, A10)
+    ws_inv["A7"] = f'=IFERROR(INDEX(Sales_Data!$C$2:$C${R},MATCH($L$7,Sales_Data!$A$2:$A${R},0)),"")'
+    ws_inv["A8"] = '=IF($A$7="","",IFERROR(INDEX(Party_Master!$B$2:$B$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),""))'
+    ws_inv["A10"] = (
+        '=IF($A$7="","","GSTIN / PAN: "&'
+        'IFERROR(INDEX(Party_Master!$D$2:$D$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&'
+        '"  |  State: "&IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&'
+        '" ("&IFERROR(INDEX(Party_Master!$F$2:$F$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&")")'
+    )
+
+    # Invoice Date (L8), Total Trips (L9), Billing Period (L10)
+    ws_inv["L8"] = f'=IFERROR(INDEX(Sales_Data!$B$2:$B${R},MATCH($L$7,Sales_Data!$A$2:$A${R},0)),"")'
+    ws_inv["L8"].number_format = "dd/mm/yyyy"
+    ws_inv["L9"] = f'=IF($L$7="","",COUNTIF(Sales_Data!$A$2:$A${R},$L$7)&" Trips (Listed Below)")'
+    ws_inv["L10"] = (
+        f'=IF($L$7="","",IFERROR('
+        f'TEXT(INDEX(Sales_Data!$D$2:$D${R},MATCH(1,Sales_Data!$N$2:$N${R},0)),"dd-mmm-yyyy")&" to "&'
+        f'TEXT(INDEX(Sales_Data!$D$2:$D${R},MATCH(COUNTIF(Sales_Data!$A$2:$A${R},$L$7),Sales_Data!$N$2:$N${R},0)),"dd-mmm-yyyy"),""))'
+    )
+
+    # Consolidated Material Summary (Rows 13 to 21)
+    for k in range(1, 10):
+        r = 12 + k
+        ws_inv[f"A{r}"] = f'=IFERROR(IF(MATCH({k},Sales_Data!$P$2:$P${R},0)>0,{k},""),"")'
+        ws_inv[f"B{r}"] = (
+            f'=IF(A{r}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0))&" ("&'
+            f'COUNTIFS(Sales_Data!$A$2:$A${R},$L$7,Sales_Data!$G$2:$G${R},INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)),Sales_Data!$J$2:$J${R},M{r})&" Trips)")'
+        )
+        ws_inv[f"I{r}"] = f'=IF(A{r}="","",INDEX(Sales_Data!$H$2:$H${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)))'
+        ws_inv[f"K{r}"] = (
+            f'=IF(A{r}="","",SUMIFS(Sales_Data!$I$2:$I${R},Sales_Data!$A$2:$A${R},$L$7,'
+            f'Sales_Data!$G$2:$G${R},INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)),Sales_Data!$J$2:$J${R},M{r}))'
+        )
+        ws_inv[f"K{r}"].number_format = "#,##0.00"
+        ws_inv[f"M{r}"] = f'=IF(A{r}="","",INDEX(Sales_Data!$J$2:$J${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)))'
+        ws_inv[f"M{r}"].number_format = "#,##0.00"
+        ws_inv[f"N{r}"] = f'=IF(A{r}="","",ROUND(K{r}*M{r},2))'
+        ws_inv[f"N{r}"].number_format = "#,##0.00"
+
+    # Row 22: Consolidated Totals
+    ws_inv["A22"] = f'="Total Consolidated Quantity ("&COUNTIF(Sales_Data!$A$2:$A${R},$L$7)&" Trips)"'
+    ws_inv["K22"] = "=SUM(K13:K21)"
+    ws_inv["N22"] = "=SUM(N13:N21)"
+
+    # Dynamic Trip-Wise Dispatch Details (Left: 1..N, Right: N+1..2N)
+    for offset in range(num_dispatch_rows):
+        row = 26 + offset
+        t_left = offset + 1
+        ws_inv[f"A{row}"] = f'=IF({t_left}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_left},"")'
+        ws_inv[f"B{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"B{row}"].number_format = "dd-mmm-yy"
+        ws_inv[f"C{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
+        ws_inv[f"D{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"E{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"F{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"F{row}"].number_format = "#,##0.00"
+        ws_inv[f"G{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
+
+        t_right = offset + 1 + num_dispatch_rows
+        ws_inv[f"I{row}"] = f'=IF({t_right}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_right},"")'
+        ws_inv[f"J{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"J{row}"].number_format = "dd-mmm-yy"
+        ws_inv[f"K{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
+        ws_inv[f"L{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"M{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"N{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"N{row}"].number_format = "#,##0.00"
+        ws_inv[f"O{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
+
+    # Auto GST & Grand Total at shifted footer rows
+    state_lookup = 'LOWER(TRIM(IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"Maharashtra")))'
+    ws_inv[f"M{f_row}"] = "=N22"
+    ws_inv[f"I{f_row+1}"] = f'=IF({state_lookup}="maharashtra","Add: CGST @ 2.5%","Add: IGST @ 5%")'
+    ws_inv[f"M{f_row+1}"] = f'=IF({state_lookup}="maharashtra",ROUND(M{f_row}*0.025,2),ROUND(M{f_row}*0.05,2))'
+    ws_inv[f"I{f_row+2}"] = f'=IF({state_lookup}="maharashtra","Add: SGST @ 2.5%","")'
+    ws_inv[f"M{f_row+2}"] = f'=IF({state_lookup}="maharashtra",ROUND(M{f_row}*0.025,2),0)'
+    ws_inv[f"M{f_row+3}"] = f"=ROUND(SUM(M{f_row}:M{f_row+2}),0)-SUM(M{f_row}:M{f_row+2})"
+    ws_inv[f"M{f_row+4}"] = f"=ROUND(SUM(M{f_row}:M{f_row+2}),0)"
+    ws_inv[f"A{f_row+1}"] = ""
+
+
+def write_sales_and_party_to_workbook(
+    sales_df: pd.DataFrame,
+    party_df: pd.DataFrame,
+    missing_df: pd.DataFrame,
+    template_bytes: Optional[bytes],
 ) -> bytes:
-    wb = openpyxl.Workbook()
+    if template_bytes:
+        wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
+    else:
+        wb = openpyxl.Workbook()
+        ws_default = wb.active
+        ws_default.title = "Sales_Data"
+        wb.create_sheet("Party_Master")
 
-    NAVY_DARK = "1B365D"
-    NAVY_MED = "2C4D75"
-    SLATE_LIGHT = "EEF2F7"
-    ZEBRA_FILL = "F8FAFC"
-    INPUT_FILL = "FFF8DC"
-    HELPER_FILL = "F1F5F9"
-    TOTAL_FILL = "E2E8F0"
-    BORDER_COLOR = "CBD5E1"
-    TEXT_DARK = "0F172A"
-    TEXT_MUTED = "475569"
+    has_single_page = "Single-Page Tax Invoice" in wb.sheetnames
+    has_two_formats = ("Format_1_Consolidated" in wb.sheetnames) and ("Format_2_Detailed" in wb.sheetnames)
 
-    thin_side = Side(style="thin", color=BORDER_COLOR)
-    med_navy = Side(style="medium", color=NAVY_DARK)
-    thin_navy = Side(style="thin", color=NAVY_DARK)
-    double_bottom = Side(style="double", color=NAVY_DARK)
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=11)
+    thin = Side(style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    border_grid = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-    border_total = Border(top=thin_navy, bottom=double_bottom, left=thin_side, right=thin_side)
-    border_input = Border(left=med_navy, right=med_navy, top=med_navy, bottom=med_navy)
+    # --- 1. Populate Sales_Data (10,000 Rows + Calculated Table Columns for Auto-Fill on Insert) ---
+    ws_s = wb["Sales_Data"] if "Sales_Data" in wb.sheetnames else wb.create_sheet("Sales_Data")
+    ws_s._tables.clear()
+    if ws_s.max_row > 0:
+        ws_s.delete_rows(1, ws_s.max_row)
 
-    font_family = "Calibri"
-    LOOKUP_MAX_ROW = max(5000, len(df_sales) + 500)
-    F1_INV_CELL = "$L$6"
-    F2_INV_CELL = "$F$6"
+    if has_single_page:
+        full_sales_headers = SALES_COLUMNS + ["Helper: Trip Seq", "Helper: Prod+Rate Key", "Helper: Unique Seq"]
+    elif has_two_formats:
+        full_sales_headers = SALES_COLUMNS + [
+            "Helper: F1 Trip Seq", "Helper: Prod+Rate Key", "Helper: F1 Unique Seq", "Helper: F2 Trip Seq"
+        ]
+    else:
+        full_sales_headers = SALES_COLUMNS
 
-    # ---------------- 1. Sales_Data ----------------
-    ws_sales = wb.active
-    ws_sales.title = "Sales_Data"
-    ws_sales.views.sheetView[0].showGridLines = True
+    for c_idx, h in enumerate(full_sales_headers, start=1):
+        cell = ws_s.cell(row=1, column=c_idx, value=h)
+        cell.fill, cell.font = header_fill, header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_s.freeze_panes = "A2"
 
-    sales_headers = [
-        "Invoice No.", "Invoice Date", "Party Name", "Dispatch Date",
-        "Challan No.", "Vehicle No.", "Material / Metal", "HSN Code",
-        "Qty (Ton)", "Rate (₹/Ton)", "Royalty Brass", "Taxable Amount (₹)", "Remarks",
-        "Helper: F1 Trip Seq", "Helper: Prod+Rate Key", "Helper: F1 Unique Seq", "Helper: F2 Trip Seq"
-    ]
-    for c_i, h in enumerate(sales_headers, start=1):
-        cell = ws_sales.cell(row=1, column=c_i, value=h)
-        cell.font = Font(name=font_family, size=10, bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor=NAVY_DARK if c_i <= 13 else "64748B")
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = border_grid
-    ws_sales.row_dimensions[1].height = 28
+    total_rows_target = max(len(sales_df) + 1000, 10000)
+    last_data_row = total_rows_target + 1
+    R_REF = last_data_row + 5
 
-    for idx, row in enumerate(df_sales.itertuples(index=False), start=2):
-        inv_no, inv_dt, party, disp_dt, ch_no, veh_no, mat, hsn, qty, rate, roy = row
-        inv_dt_val = inv_dt.date() if pd.notna(inv_dt) and hasattr(inv_dt, "date") else (inv_dt if pd.notna(inv_dt) else None)
-        disp_dt_val = disp_dt.date() if pd.notna(disp_dt) and hasattr(disp_dt, "date") else (disp_dt if pd.notna(disp_dt) else None)
-        roy_val = None if pd.isna(roy) or str(roy).strip() == "" else roy
-        vals = [inv_no, inv_dt_val, party, disp_dt_val, ch_no, veh_no, mat, hsn, float(qty), float(rate), roy_val]
+    # Write extracted PDF rows
+    for idx, row in sales_df.iterrows():
+        r = idx + 2
+        inv_val = clean_invoice_no_val(row["Invoice No."])
+        inv_dt = parse_date_obj(row["Invoice Date"])
+        disp_dt = parse_date_obj(row["Dispatch Date"])
 
-        for c_i, v in enumerate(vals, start=1):
-            c = ws_sales.cell(row=idx, column=c_i, value=v)
-            c.font = Font(name=font_family, size=10, color=TEXT_DARK)
-            c.border = border_grid
-            if c_i in (2, 4):
-                c.number_format = "dd-mmm-yyyy"
-                c.alignment = Alignment(horizontal="center")
-            elif c_i in (1, 5, 8, 11):
-                c.alignment = Alignment(horizontal="center")
-            elif c_i in (9, 10):
-                c.number_format = "#,##0.00"
-                c.alignment = Alignment(horizontal="right")
+        ws_s.cell(row=r, column=1, value=inv_val)
+        c_inv_dt = ws_s.cell(row=r, column=2, value=inv_dt if inv_dt else row["Invoice Date"])
+        c_inv_dt.number_format = "dd-mmm-yyyy"
+        ws_s.cell(row=r, column=3, value=row["Party Name"])
+        c_disp_dt = ws_s.cell(row=r, column=4, value=disp_dt if disp_dt else row["Dispatch Date"])
+        c_disp_dt.number_format = "dd-mmm-yyyy"
+        ws_s.cell(row=r, column=5, value=clean_challan_val(row["Challan No."]))
+        ws_s.cell(row=r, column=6, value=row["Vehicle No."])
+        ws_s.cell(row=r, column=7, value=row["Material / Metal"])
+        ws_s.cell(row=r, column=8, value=str(row["HSN Code"]) if pd.notna(row["HSN Code"]) else "")
+        c_qty = ws_s.cell(row=r, column=9, value=float(row["Qty (Ton)"]))
+        c_qty.number_format = "#,##0.00"
+        c_rate = ws_s.cell(row=r, column=10, value=float(row["Rate (₹/Ton)"]))
+        c_rate.number_format = "#,##0.00"
+        royalty = row["Royalty Brass"]
+        ws_s.cell(row=r, column=11, value=None if pd.isna(royalty) or royalty == "" else royalty)
+        ws_s.cell(row=r, column=13, value=None if pd.isna(row["Remarks"]) or row["Remarks"] == "" else row["Remarks"])
 
-        c_amt = ws_sales.cell(row=idx, column=12, value=f'=IF(I{idx}="","",ROUND(I{idx}*J{idx},2))')
-        c_amt.font = Font(name=font_family, size=10, color=TEXT_DARK)
+    # Fill live insert-safe formulas for ALL rows from Row 2 to Row 10001
+    for r in range(2, last_data_row + 1):
+        c_amt = ws_s.cell(row=r, column=12, value=f'=IF(I{r}="","",ROUND(I{r}*J{r},2))')
         c_amt.number_format = "#,##0.00"
-        c_amt.alignment = Alignment(horizontal="right")
-        c_amt.border = border_grid
 
-        c_rem = ws_sales.cell(row=idx, column=13, value="")
-        c_rem.border = border_grid
-
-        f1_ref = f"'Format_1_Consolidated'!{F1_INV_CELL}" if include_f1 else "0"
-        f2_ref = f"'Format_2_Detailed'!{F2_INV_CELL}" if include_f2 else "0"
-
-        h1 = ws_sales.cell(row=idx, column=14, value=f'=IF(AND(A{idx}<>"",A{idx}={f1_ref}),COUNTIF(INDIRECT("A2:A"&ROW()),{f1_ref}),"")')
-        h2 = ws_sales.cell(row=idx, column=15, value=f'=IF(A{idx}="","",A{idx}&"|"&G{idx}&"|"&TEXT(J{idx},"0.00"))')
-        h3 = ws_sales.cell(row=idx, column=16, value=f'=IF(AND(A{idx}<>"",A{idx}={f1_ref},COUNTIF(INDIRECT("O2:O"&ROW()),O{idx})=1),MAX(INDIRECT("P1:P"&ROW()-1))+1,"")')
-        h4 = ws_sales.cell(row=idx, column=17, value=f'=IF(AND(A{idx}<>"",A{idx}={f2_ref}),COUNTIF(INDIRECT("A2:A"&ROW()),{f2_ref}),"")')
-        for hc in (h1, h2, h3, h4):
-            hc.font = Font(name=font_family, size=9, color=TEXT_MUTED)
-            hc.fill = PatternFill("solid", fgColor=HELPER_FILL)
-            hc.alignment = Alignment(horizontal="center")
-            hc.border = border_grid
-
-    last_sales_row = max(2, len(df_sales) + 1)
-    sales_table = Table(displayName="SalesTable", ref=f"A1:Q{last_sales_row}")
-    sales_table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
-    ws_sales.add_table(sales_table)
-
-    for col_i, w in {1:12,2:14,3:36,4:14,5:12,6:16,7:16,8:11,9:12,10:13,11:13,12:18,13:16,14:15,15:22,16:16,17:15}.items():
-        ws_sales.column_dimensions[get_column_letter(col_i)].width = w
-    ws_sales.freeze_panes = "A2"
-
-    # ---------------- 2. Party_Master ----------------
-    ws_party = wb.create_sheet("Party_Master")
-    party_headers = ["Party Name", "Billing Address", "Shipping Address", "GSTIN / PAN", "State", "State Code"]
-    for c_i, h in enumerate(party_headers, start=1):
-        c = ws_party.cell(row=1, column=c_i, value=h)
-        c.font = Font(name=font_family, size=10, bold=True, color="FFFFFF")
-        c.fill = PatternFill("solid", fgColor=NAVY_DARK)
-        c.alignment = Alignment(horizontal="center", vertical="center")
-        c.border = border_grid
-    ws_party.row_dimensions[1].height = 26
-
-    for r_i, row in enumerate(df_party.itertuples(index=False), start=2):
-        for c_i, v in enumerate(list(row)[:6], start=1):
-            c = ws_party.cell(row=r_i, column=c_i, value="" if pd.isna(v) else v)
-            c.font = Font(name=font_family, size=10, color=TEXT_DARK)
-            c.border = border_grid
-            c.alignment = Alignment(horizontal="center" if c_i in (4,5,6) else "left", vertical="center", wrap_text=True)
-        ws_party.row_dimensions[r_i].height = 28
-
-    last_party_row = max(2, len(df_party) + 1)
-    party_table = Table(displayName="PartyTable", ref=f"A1:F{last_party_row}")
-    party_table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
-    ws_party.add_table(party_table)
-    for col_i, w in {1:38, 2:52, 3:46, 4:22, 5:16, 6:12}.items():
-        ws_party.column_dimensions[get_column_letter(col_i)].width = w
-    ws_party.freeze_panes = "A2"
-
-    # ---------------- 3. Format_1_Consolidated ----------------
-    if include_f1:
-        ws1 = wb.create_sheet("Format_1_Consolidated")
-        ws1.views.sheetView[0].showGridLines = False
-
-        ws1.merge_cells("A1:I1")
-        ws1["A1"] = seller["name"]
-        ws1["A1"].font = Font(name=font_family, size=18, bold=True, color="FFFFFF")
-        ws1["A1"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws1["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("J1:N1")
-        ws1["J1"] = "TAX INVOICE"
-        ws1["J1"].font = Font(name=font_family, size=16, bold=True, color="FFFFFF")
-        ws1["J1"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws1["J1"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws1.row_dimensions[1].height = 28
-
-        ws1.merge_cells("A2:I2")
-        ws1["A2"] = seller["tagline"]
-        ws1["A2"].font = Font(name=font_family, size=10, italic=True, color="E2E8F0")
-        ws1["A2"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws1["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("J2:N2")
-        ws1["J2"] = f"GSTIN: {seller['gstin']}"
-        ws1["J2"].font = Font(name=font_family, size=10, bold=True, color="FFFFFF")
-        ws1["J2"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws1["J2"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws1.row_dimensions[2].height = 18
-
-        ws1.merge_cells("A3:I3")
-        ws1["A3"] = f"{seller['address']} | Contact: {seller['contact']}"
-        ws1["A3"].font = Font(name=font_family, size=8.5, color=TEXT_DARK)
-        ws1["A3"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws1["A3"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("J3:N3")
-        ws1["J3"] = f"PAN: {seller['pan']}"
-        ws1["J3"].font = Font(name=font_family, size=9, bold=True, color=TEXT_DARK)
-        ws1["J3"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws1["J3"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws1.row_dimensions[3].height = 18
-        ws1.row_dimensions[4].height = 6
-
-        ws1.merge_cells("A5:H5")
-        ws1["A5"] = "BILLED TO (CLIENT DETAILS)"
-        ws1["A5"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws1["A5"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws1["A5"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("I5:N5")
-        ws1["I5"] = "INVOICE & SUPPLY SUMMARY  (Type Invoice No. in Yellow Box)"
-        ws1["I5"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws1["I5"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws1["I5"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws1.row_dimensions[5].height = 20
-
-        ws1.merge_cells("A6:H6")
-        ws1["A6"] = f'=IFERROR(INDEX(Sales_Data!$C$2:$C${LOOKUP_MAX_ROW},MATCH({F1_INV_CELL},Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},0)),"Invoice Not Found")'
-        ws1["A6"].font = Font(name=font_family, size=11, bold=True, color=NAVY_DARK)
-        ws1["A6"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("A7:H8")
-        ws1["A7"] = '=IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,2,FALSE),"")'
-        ws1["A7"].font = Font(name=font_family, size=9.5, color=TEXT_DARK)
-        ws1["A7"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
-
-        ws1.merge_cells("A9:H9")
-        ws1["A9"] = '=IF(A6="Invoice Not Found","","GSTIN / PAN: "&IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,4,FALSE),"")&"  |  State: "&IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,5,FALSE),"")&" ("&IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,6,FALSE),"")&")")'
-        ws1["A9"].font = Font(name=font_family, size=9, bold=True, color=TEXT_DARK)
-        ws1["A9"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        meta_f1 = [
-            (6, "Invoice No. :", selected_inv_f1, True),
-            (7, "Invoice Date :", f'=IFERROR(INDEX(Sales_Data!$B$2:$B${LOOKUP_MAX_ROW},MATCH({F1_INV_CELL},Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},0)),"")', False),
-            (8, "Total Challans / Trips :", f'=IF(COUNTIF(Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F1_INV_CELL})=0,"",COUNTIF(Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F1_INV_CELL})&" Trips (Listed Below)")', False),
-            (9, "Billing Period :", '=IF(COUNT(B26:B40,I26:I40)=0,"",TEXT(MIN(B26:B40,I26:I40),"dd-mmm-yyyy")&" to "&TEXT(MAX(B26:B40,I26:I40),"dd-mmm-yyyy"))', False),
-        ]
-        for r_n, lbl, val, is_inp in meta_f1:
-            ws1.merge_cells(start_row=r_n, start_column=9, end_row=r_n, end_column=11)
-            ws1.merge_cells(start_row=r_n, start_column=12, end_row=r_n, end_column=14)
-            cl = ws1.cell(row=r_n, column=9, value=lbl)
-            cl.font = Font(name=font_family, size=9.5, bold=True, color=TEXT_MUTED)
-            cl.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            cv = ws1.cell(row=r_n, column=12, value=val)
-            cv.font = Font(name=font_family, size=11 if is_inp else 9.5, bold=True, color=NAVY_DARK if is_inp else TEXT_DARK)
-            cv.alignment = Alignment(horizontal="center" if is_inp else "right", vertical="center")
-            if is_inp:
-                cv.fill = PatternFill("solid", fgColor=INPUT_FILL)
-            if r_n == 7:
-                cv.number_format = "dd/mm/yyyy"
-            ws1.row_dimensions[r_n].height = 20 if is_inp else 18
-
-        for r_n in range(6, 10):
-            for c_n in range(1, 15):
-                ws1.cell(row=r_n, column=c_n).border = border_grid
-        for c_n in range(12, 15):
-            ws1.cell(row=6, column=c_n).border = border_input
-        ws1.row_dimensions[10].height = 6
-
-        mat_headers = [
-            (1, 1, "Sr."), (2, 6, "Material / Product Description"), (7, 7, "Trips"),
-            (8, 9, "HSN Code"), (10, 11, "Total Qty (Ton)"), (12, 12, "Rate (₹/Ton)"), (13, 14, "Amount (₹)")
-        ]
-        for c1, c2, txt in mat_headers:
-            if c2 > c1:
-                ws1.merge_cells(start_row=11, start_column=c1, end_row=11, end_column=c2)
-            cell = ws1.cell(row=11, column=c1, value=txt)
-            cell.font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor=NAVY_DARK)
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-            for cc in range(c1, c2 + 1):
-                ws1.cell(row=11, column=cc).border = border_grid
-        ws1.row_dimensions[11].height = 22
-
-        for idx, r_n in enumerate(range(12, 22), start=1):
-            for c1, c2, _ in mat_headers:
-                if c2 > c1:
-                    ws1.merge_cells(start_row=r_n, start_column=c1, end_row=r_n, end_column=c2)
-                for cc in range(c1, c2 + 1):
-                    c = ws1.cell(row=r_n, column=cc)
-                    c.border = border_grid
-                    if idx % 2 == 0:
-                        c.fill = PatternFill("solid", fgColor=ZEBRA_FILL)
-
-            ws1.cell(row=r_n, column=1, value=f'=IF(B{r_n}="","",{idx})').alignment = Alignment(horizontal="center", vertical="center")
-            c_mat = ws1.cell(row=r_n, column=2, value=f'=IFERROR(INDEX(Sales_Data!$G$2:$G${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$P$2:$P${LOOKUP_MAX_ROW},0)),"")')
-            c_mat.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            c_mat.font = Font(name=font_family, size=9.5, bold=True, color=TEXT_DARK)
-
-            c_trp = ws1.cell(row=r_n, column=7, value=f'=IF(B{r_n}="","",COUNTIFS(Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F1_INV_CELL},Sales_Data!$G$2:$G${LOOKUP_MAX_ROW},B{r_n},Sales_Data!$J$2:$J${LOOKUP_MAX_ROW},L{r_n}))')
-            c_trp.alignment = Alignment(horizontal="center", vertical="center")
-
-            c_hsn = ws1.cell(row=r_n, column=8, value=f'=IFERROR(INDEX(Sales_Data!$H$2:$H${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$P$2:$P${LOOKUP_MAX_ROW},0)),"")')
-            c_hsn.alignment = Alignment(horizontal="center", vertical="center")
-
-            c_qty = ws1.cell(row=r_n, column=10, value=f'=IF(B{r_n}="","",SUMIFS(Sales_Data!$I$2:$I${LOOKUP_MAX_ROW},Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F1_INV_CELL},Sales_Data!$G$2:$G${LOOKUP_MAX_ROW},B{r_n},Sales_Data!$J$2:$J${LOOKUP_MAX_ROW},L{r_n}))')
-            c_qty.alignment = Alignment(horizontal="right", vertical="center")
-            c_qty.number_format = "#,##0.00"
-
-            c_rt = ws1.cell(row=r_n, column=12, value=f'=IFERROR(INDEX(Sales_Data!$J$2:$J${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$P$2:$P${LOOKUP_MAX_ROW},0)),"")')
-            c_rt.alignment = Alignment(horizontal="right", vertical="center")
-            c_rt.number_format = "#,##0.00"
-
-            c_am = ws1.cell(row=r_n, column=13, value=f'=IF(B{r_n}="","",ROUND(J{r_n}*L{r_n},2))')
-            c_am.alignment = Alignment(horizontal="right", vertical="center")
-            c_am.number_format = "#,##0.00"
-            c_am.font = Font(name=font_family, size=9.5, bold=True, color=TEXT_DARK)
-            ws1.row_dimensions[r_n].height = 17
-
-        ws1.merge_cells("A22:F22")
-        ws1["A22"] = '=IF(SUM(G12:G21)=0,"Total Consolidated Quantity","Total Consolidated Quantity ("&SUM(G12:G21)&" Trips)")'
-        ws1["A22"].alignment = Alignment(horizontal="right", vertical="center")
-        ws1["A22"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-
-        ws1["G22"] = "=SUM(G12:G21)"
-        ws1["G22"].alignment = Alignment(horizontal="center", vertical="center")
-        ws1["G22"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-
-        ws1.merge_cells("H22:I22")
-        ws1.merge_cells("J22:K22")
-        ws1["J22"] = "=SUM(J12:J21)"
-        ws1["J22"].alignment = Alignment(horizontal="right", vertical="center")
-        ws1["J22"].number_format = '#,##0.00" Ton"'
-        ws1["J22"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-
-        ws1.merge_cells("M22:N22")
-        ws1["M22"] = "=SUM(M12:M21)"
-        ws1["M22"].alignment = Alignment(horizontal="right", vertical="center")
-        ws1["M22"].number_format = "#,##0.00"
-        ws1["M22"].font = Font(name=font_family, size=10, bold=True, color=NAVY_DARK)
-
-        for cc in range(1, 15):
-            c = ws1.cell(row=22, column=cc)
-            c.fill = PatternFill("solid", fgColor=TOTAL_FILL)
-            c.border = border_total
-        ws1.row_dimensions[22].height = 20
-        ws1.row_dimensions[23].height = 6
-
-        ws1.merge_cells("A24:N24")
-        ws1["A24"] = "TRIP-WISE DISPATCH & CHALLAN DETAILS  (All weights verified as per weighbridge challans)"
-        ws1["A24"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws1["A24"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws1["A24"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws1.row_dimensions[24].height = 19
-
-        disp_cols = ["Sr", "Date", "Ch.", "Vehicle No.", "Metal", "Ton", "Roy"]
-        for block in range(2):
-            off = block * 7
-            for ci, txt in enumerate(disp_cols, start=1):
-                c = ws1.cell(row=25, column=off + ci, value=txt)
-                c.font = Font(name=font_family, size=8.5, bold=True, color=NAVY_DARK)
-                c.fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-                c.alignment = Alignment(horizontal="center", vertical="center")
-                c.border = border_grid
-        ws1.row_dimensions[25].height = 18
-
-        for i in range(15):
-            r_n = 26 + i
-            ws1.row_dimensions[r_n].height = 16
-            for block in range(2):
-                trip_no = i + 1 + (block * 15)
-                off = block * 7
-                c1 = ws1.cell(row=r_n, column=off+1, value=f'=IF(ISNUMBER(MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),{trip_no},"")')
-                c2 = ws1.cell(row=r_n, column=off+2, value=f'=IFERROR(INDEX(Sales_Data!$D$2:$D${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),"")')
-                c2.number_format = "dd-mmm-yy"
-                c3 = ws1.cell(row=r_n, column=off+3, value=f'=IFERROR(INDEX(Sales_Data!$E$2:$E${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),"")')
-                c4 = ws1.cell(row=r_n, column=off+4, value=f'=IFERROR(INDEX(Sales_Data!$F$2:$F${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),"")')
-                c5 = ws1.cell(row=r_n, column=off+5, value=f'=IFERROR(INDEX(Sales_Data!$G$2:$G${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),"")')
-                c6 = ws1.cell(row=r_n, column=off+6, value=f'=IFERROR(INDEX(Sales_Data!$I$2:$I${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0)),"")')
-                c6.number_format = "0.00"
-                c7 = ws1.cell(row=r_n, column=off+7, value=f'=IFERROR(IF(INDEX(Sales_Data!$K$2:$K${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0))="","",INDEX(Sales_Data!$K$2:$K${LOOKUP_MAX_ROW},MATCH({trip_no},Sales_Data!$N$2:$N${LOOKUP_MAX_ROW},0))),"")')
-                for ci, c in enumerate((c1, c2, c3, c4, c5, c6, c7), start=1):
-                    c.font = Font(name=font_family, size=8.5, color=TEXT_DARK)
-                    c.border = border_grid
-                    c.alignment = Alignment(horizontal="right" if ci == 6 else "center", vertical="center")
-                    if i % 2 == 1:
-                        c.fill = PatternFill("solid", fgColor=ZEBRA_FILL)
-
-        ws1.row_dimensions[41].height = 6
-        ws1.merge_cells("A42:H42")
-        ws1["A42"] = "TOTAL AMOUNT CHARGEABLE (IN WORDS)"
-        ws1["A42"].font = Font(name=font_family, size=8.5, bold=True, color=NAVY_DARK)
-        ws1["A42"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws1["A42"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("A43:H45")
-        ws1["A43"] = make_inr_words_excel_formula("L46")
-        ws1["A43"].font = Font(name=font_family, size=10, bold=True, italic=True, color=TEXT_DARK)
-        ws1["A43"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
-
-        ws1.merge_cells("A46:H46")
-        ws1["A46"] = "E. & O.E. | Tax Payable on Reverse Charge: No"
-        ws1["A46"].font = Font(name=font_family, size=8, italic=True, color=TEXT_MUTED)
-        ws1["A46"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        tax_f1 = [
-            (42, "Taxable / Gross Total", "=M22", False),
-            (43, f"Add: CGST @ {cgst_rate}%", f"=ROUND(L42*{cgst_rate/100},2)", False),
-            (44, f"Add: SGST @ {sgst_rate}%", f"=ROUND(L42*{sgst_rate/100},2)", False),
-            (45, "Round Off", "=ROUND(L42+L43+L44,0)-(L42+L43+L44)", False),
-            (46, "Grand Total (₹)", "=ROUND(L42+L43+L44,0)", True),
-        ]
-        for r_n, lbl, fm, is_g in tax_f1:
-            ws1.merge_cells(start_row=r_n, start_column=9, end_row=r_n, end_column=11)
-            ws1.merge_cells(start_row=r_n, start_column=12, end_row=r_n, end_column=14)
-            cl = ws1.cell(row=r_n, column=9, value=lbl)
-            cv = ws1.cell(row=r_n, column=12, value=fm)
-            cl.font = Font(name=font_family, size=10 if is_g else 9.5, bold=is_g, color="FFFFFF" if is_g else TEXT_DARK)
-            cv.font = Font(name=font_family, size=11 if is_g else 9.5, bold=True, color="FFFFFF" if is_g else TEXT_DARK)
-            cl.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            cv.alignment = Alignment(horizontal="right", vertical="center")
-            cv.number_format = "₹#,##0.00" if is_g else "#,##0.00"
-            if is_g:
-                for cc in range(9, 15):
-                    ws1.cell(row=r_n, column=cc).fill = PatternFill("solid", fgColor=NAVY_DARK)
-            ws1.row_dimensions[r_n].height = 22 if is_g else 18
-
-        for r_n in range(42, 47):
-            for c_n in range(1, 15):
-                ws1.cell(row=r_n, column=c_n).border = border_grid
-
-        ws1.row_dimensions[47].height = 6
-        ws1.merge_cells("A48:H48")
-        ws1["A48"] = "BANK DETAILS FOR RTGS / NEFT"
-        ws1["A48"].font = Font(name=font_family, size=9, bold=True, color="FFFFFF")
-        ws1["A48"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws1["A48"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws1.merge_cells("I48:N48")
-        ws1["I48"] = f"For {seller['name']}"
-        ws1["I48"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws1["I48"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws1["I48"].alignment = Alignment(horizontal="center", vertical="center")
-        ws1.row_dimensions[48].height = 18
-
-        for r_n, txt in [
-            (49, f"Account Name: {seller['name']}   |   Account Type: {seller['acc_type']}"),
-            (50, f"Bank & Branch: {seller['bank']}"),
-            (51, f"Account No.: {seller['acc_no']}   |   IFSC Code: {seller['ifsc']}"),
-            (52, "Terms: Goods once sold will not be taken back. Interest @ 18% p.a. after due date. Subject to Bhiwandi/Thane Jurisdiction."),
-        ]:
-            ws1.merge_cells(start_row=r_n, start_column=1, end_row=r_n, end_column=8)
-            c = ws1.cell(row=r_n, column=1, value=txt)
-            c.font = Font(name=font_family, size=8 if r_n == 52 else 9, bold=(r_n in (49, 51)), color=TEXT_MUTED if r_n == 52 else TEXT_DARK)
-            c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            ws1.row_dimensions[r_n].height = 16
-
-        ws1.merge_cells("I49:N51")
-        ws1.merge_cells("I52:N52")
-        ws1["I52"] = "Authorized Signatory"
-        ws1["I52"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-        ws1["I52"].alignment = Alignment(horizontal="center", vertical="center")
-        for r_n in range(48, 53):
-            for c_n in range(1, 15):
-                ws1.cell(row=r_n, column=c_n).border = border_grid
-
-        for col_i, w in {1:4.5,2:10.5,3:6,4:13.5,5:9,6:7.5,7:5.5,8:4.5,9:10.5,10:6,11:13.5,12:9,13:7.5,14:5.5}.items():
-            ws1.column_dimensions[get_column_letter(col_i)].width = w
-        ws1.page_setup.orientation = ws1.ORIENTATION_PORTRAIT
-        ws1.page_setup.paperSize = ws1.PAPERSIZE_A4
-        ws1.sheet_properties.pageSetUpPr.fitToPage = True
-        ws1.page_setup.fitToWidth = 1
-        ws1.page_setup.fitToHeight = 1
-
-    # ---------------- 4. Format_2_Detailed ----------------
-    if include_f2:
-        ws2 = wb.create_sheet("Format_2_Detailed")
-        ws2.views.sheetView[0].showGridLines = False
-
-        ws2.merge_cells("A1:E1")
-        ws2["A1"] = seller["name"]
-        ws2["A1"].font = Font(name=font_family, size=18, bold=True, color="FFFFFF")
-        ws2["A1"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("F1:H1")
-        ws2["F1"] = "TAX INVOICE"
-        ws2["F1"].font = Font(name=font_family, size=16, bold=True, color="FFFFFF")
-        ws2["F1"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws2["F1"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws2.row_dimensions[1].height = 28
-
-        ws2.merge_cells("A2:E2")
-        ws2["A2"] = seller["tagline"]
-        ws2["A2"].font = Font(name=font_family, size=10, italic=True, color="E2E8F0")
-        ws2["A2"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws2["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("F2:H2")
-        ws2["F2"] = f"GSTIN: {seller['gstin']}"
-        ws2["F2"].font = Font(name=font_family, size=10, bold=True, color="FFFFFF")
-        ws2["F2"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws2["F2"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws2.row_dimensions[2].height = 18
-
-        ws2.merge_cells("A3:E3")
-        ws2["A3"] = f"{seller['address']} | {seller['contact']}"
-        ws2["A3"].font = Font(name=font_family, size=8.5, color=TEXT_DARK)
-        ws2["A3"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws2["A3"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("F3:H3")
-        ws2["F3"] = f"PAN: {seller['pan']}"
-        ws2["F3"].font = Font(name=font_family, size=9, bold=True, color=TEXT_DARK)
-        ws2["F3"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws2["F3"].alignment = Alignment(horizontal="right", vertical="center", indent=1)
-        ws2.row_dimensions[3].height = 18
-        ws2.row_dimensions[4].height = 6
-
-        ws2.merge_cells("A5:D5")
-        ws2["A5"] = "BILLED TO (PARTY DETAILS)"
-        ws2["A5"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws2["A5"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws2["A5"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("E5:H5")
-        ws2["E5"] = "INVOICE DETAILS  (Type Bill No. in Yellow Box)"
-        ws2["E5"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws2["E5"].fill = PatternFill("solid", fgColor=NAVY_DARK)
-        ws2["E5"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws2.row_dimensions[5].height = 20
-
-        ws2.merge_cells("A6:D6")
-        ws2["A6"] = f'=IFERROR(INDEX(Sales_Data!$C$2:$C${LOOKUP_MAX_ROW},MATCH({F2_INV_CELL},Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},0)),"Invoice Not Found")'
-        ws2["A6"].font = Font(name=font_family, size=11, bold=True, color=NAVY_DARK)
-        ws2["A6"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("A7:D8")
-        ws2["A7"] = '=IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,2,FALSE),"")'
-        ws2["A7"].font = Font(name=font_family, size=9.5, color=TEXT_DARK)
-        ws2["A7"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
-
-        ws2.merge_cells("A9:D9")
-        ws2["A9"] = '=IF(A6="Invoice Not Found","","GST NO. / PAN NO.: "&IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,4,FALSE),""))'
-        ws2["A9"].font = Font(name=font_family, size=9.5, bold=True, color=TEXT_DARK)
-        ws2["A9"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        meta_f2 = [
-            (6, "Bill No. :", selected_inv_f2, True),
-            (7, "Date :", f'=IFERROR(INDEX(Sales_Data!$B$2:$B${LOOKUP_MAX_ROW},MATCH({F2_INV_CELL},Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},0)),"")', False),
-            (8, "Shipping Address :", '=IFERROR(VLOOKUP(A6,Party_Master!$A$2:$F$500,5,FALSE),"")', False),
-            (9, "Challan / Vehicle :", f'=IF(COUNTIF(Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F2_INV_CELL})=0,"","Attached ("&COUNTIF(Sales_Data!$A$2:$A${LOOKUP_MAX_ROW},{F2_INV_CELL})&" Trips)")', False),
-        ]
-        for r_n, lbl, val, is_inp in meta_f2:
-            ws2.merge_cells(start_row=r_n, start_column=6, end_row=r_n, end_column=8)
-            cl = ws2.cell(row=r_n, column=5, value=lbl)
-            cl.font = Font(name=font_family, size=9.5, bold=True, color=TEXT_MUTED)
-            cl.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            cv = ws2.cell(row=r_n, column=6, value=val)
-            cv.font = Font(name=font_family, size=11 if is_inp else 9.5, bold=True, color=NAVY_DARK if is_inp else TEXT_DARK)
-            cv.alignment = Alignment(horizontal="center" if is_inp else "right", vertical="center")
-            if is_inp:
-                cv.fill = PatternFill("solid", fgColor=INPUT_FILL)
-            if r_n == 7:
-                cv.number_format = "dd/mm/yyyy"
-            ws2.row_dimensions[r_n].height = 20 if is_inp else 18
-
-        for r_n in range(6, 10):
-            for c_n in range(1, 9):
-                ws2.cell(row=r_n, column=c_n).border = border_grid
-        for c_n in range(6, 9):
-            ws2.cell(row=6, column=c_n).border = border_input
-        ws2.row_dimensions[10].height = 6
-
-        for ci, txt in enumerate(["Sr.", "DATE", "VEHICLE NO.", "CH. NO.", "METAL", "TON", "RATE (₹)", "AMOUNT (₹)"], start=1):
-            c = ws2.cell(row=11, column=ci, value=txt)
-            c.font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-            c.fill = PatternFill("solid", fgColor=NAVY_DARK)
-            c.alignment = Alignment(horizontal="center", vertical="center")
-            c.border = border_grid
-        ws2.row_dimensions[11].height = 22
-
-        F2_START, F2_END = 12, 36
-        for idx, r_n in enumerate(range(F2_START, F2_END + 1), start=1):
-            ws2.row_dimensions[r_n].height = 17
-            c1 = ws2.cell(row=r_n, column=1, value=f'=IF(ISNUMBER(MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),{idx},"")')
-            c2 = ws2.cell(row=r_n, column=2, value=f'=IFERROR(INDEX(Sales_Data!$D$2:$D${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c2.number_format = "dd-mmm-yy"
-            c3 = ws2.cell(row=r_n, column=3, value=f'=IFERROR(INDEX(Sales_Data!$F$2:$F${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c4 = ws2.cell(row=r_n, column=4, value=f'=IFERROR(INDEX(Sales_Data!$E$2:$E${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c5 = ws2.cell(row=r_n, column=5, value=f'=IFERROR(INDEX(Sales_Data!$G$2:$G${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c6 = ws2.cell(row=r_n, column=6, value=f'=IFERROR(INDEX(Sales_Data!$I$2:$I${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c6.number_format = "#,##0.00"
-            c7 = ws2.cell(row=r_n, column=7, value=f'=IFERROR(INDEX(Sales_Data!$J$2:$J${LOOKUP_MAX_ROW},MATCH({idx},Sales_Data!$Q$2:$Q${LOOKUP_MAX_ROW},0)),"")')
-            c7.number_format = "#,##0.00"
-            c8 = ws2.cell(row=r_n, column=8, value=f'=IF(F{r_n}="","",ROUND(F{r_n}*G{r_n},2))')
-            c8.number_format = "#,##0.00"
-            for ci, c in enumerate((c1, c2, c3, c4, c5, c6, c7, c8), start=1):
-                c.font = Font(name=font_family, size=9.5, bold=(ci == 8), color=TEXT_DARK)
-                c.border = border_grid
-                c.alignment = Alignment(horizontal="right" if ci in (6, 7, 8) else "center", vertical="center")
-                if idx % 2 == 0:
-                    c.fill = PatternFill("solid", fgColor=ZEBRA_FILL)
-
-        ws2.merge_cells("A37:E37")
-        ws2["A37"] = "Total Quantity & Gross Taxable Value"
-        ws2["A37"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-        ws2["A37"].alignment = Alignment(horizontal="right", vertical="center")
-        ws2["F37"] = "=SUM(F12:F36)"
-        ws2["F37"].number_format = '#,##0.00" Ton"'
-        ws2["F37"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-        ws2["F37"].alignment = Alignment(horizontal="right", vertical="center")
-        ws2["H37"] = "=SUM(H12:H36)"
-        ws2["H37"].number_format = "#,##0.00"
-        ws2["H37"].font = Font(name=font_family, size=10, bold=True, color=NAVY_DARK)
-        ws2["H37"].alignment = Alignment(horizontal="right", vertical="center")
-        for cc in range(1, 9):
-            c = ws2.cell(row=37, column=cc)
-            c.fill = PatternFill("solid", fgColor=TOTAL_FILL)
-            c.border = border_total
-        ws2.row_dimensions[37].height = 20
-
-        ws2.merge_cells("A38:E38")
-        ws2["A38"] = "Amount Chargeable (In Words)"
-        ws2["A38"].font = Font(name=font_family, size=9, bold=True, color=NAVY_DARK)
-        ws2["A38"].fill = PatternFill("solid", fgColor=SLATE_LIGHT)
-        ws2["A38"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws2.merge_cells("A39:E42")
-        ws2["A39"] = make_inr_words_excel_formula("H42")
-        ws2["A39"].font = Font(name=font_family, size=10, bold=True, italic=True, color=TEXT_DARK)
-        ws2["A39"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
-
-        tax_f2 = [
-            (38, "Gross Total", "=H37", False),
-            (39, f"CGST @ {cgst_rate}%", f"=ROUND(H38*{cgst_rate/100},2)", False),
-            (40, f"SGST @ {sgst_rate}%", f"=ROUND(H38*{sgst_rate/100},2)", False),
-            (41, "Round Off", "=ROUND(H38+H39+H40,0)-(H38+H39+H40)", False),
-            (42, "Grand Total (₹)", "=ROUND(H38+H39+H40,0)", True),
-        ]
-        for r_n, lbl, fm, is_g in tax_f2:
-            ws2.merge_cells(start_row=r_n, start_column=6, end_row=r_n, end_column=7)
-            cl = ws2.cell(row=r_n, column=6, value=lbl)
-            cv = ws2.cell(row=r_n, column=8, value=fm)
-            cl.font = Font(name=font_family, size=10 if is_g else 9.5, bold=is_g, color="FFFFFF" if is_g else TEXT_DARK)
-            cv.font = Font(name=font_family, size=11 if is_g else 9.5, bold=True, color="FFFFFF" if is_g else TEXT_DARK)
-            cl.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            cv.alignment = Alignment(horizontal="right", vertical="center")
-            cv.number_format = "₹#,##0.00" if is_g else "#,##0.00"
-            if is_g:
-                for cc in range(6, 9):
-                    ws2.cell(row=r_n, column=cc).fill = PatternFill("solid", fgColor=NAVY_DARK)
-            ws2.row_dimensions[r_n].height = 22 if is_g else 18
-
-        for r_n in range(38, 43):
-            for c_n in range(1, 9):
-                ws2.cell(row=r_n, column=c_n).border = border_grid
-
-        ws2.row_dimensions[43].height = 6
-        ws2.merge_cells("A44:E44")
-        ws2["A44"] = "Bank Details:"
-        ws2["A44"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws2["A44"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws2["A44"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
-
-        ws2.merge_cells("F44:H44")
-        ws2["F44"] = f"For: {seller['name']}"
-        ws2["F44"].font = Font(name=font_family, size=9.5, bold=True, color="FFFFFF")
-        ws2["F44"].fill = PatternFill("solid", fgColor=NAVY_MED)
-        ws2["F44"].alignment = Alignment(horizontal="center", vertical="center")
-        ws2.row_dimensions[44].height = 19
-
-        for r_n, txt in [
-            (45, f"Name: {seller['name']}   |   Account Type: {seller['acc_type']}"),
-            (46, f"Bank Name: {seller['bank']}"),
-            (47, f"Account No.: {seller['acc_no']}   |   IFSC Code: {seller['ifsc']}"),
-            (48, "Subject to Bhiwandi / Thane Jurisdiction. E. & O.E."),
-        ]:
-            ws2.merge_cells(start_row=r_n, start_column=1, end_row=r_n, end_column=5)
-            c = ws2.cell(row=r_n, column=1, value=txt)
-            c.font = Font(name=font_family, size=8.5 if r_n == 48 else 9.5, bold=(r_n in (45, 47)), color=TEXT_MUTED if r_n == 48 else TEXT_DARK)
-            c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-            ws2.row_dimensions[r_n].height = 17
-
-        ws2.merge_cells("F45:H47")
-        ws2.merge_cells("F48:H48")
-        ws2["F48"] = "Authorized Signatory"
-        ws2["F48"].font = Font(name=font_family, size=9.5, bold=True, color=NAVY_DARK)
-        ws2["F48"].alignment = Alignment(horizontal="center", vertical="center")
-        for r_n in range(44, 49):
-            for c_n in range(1, 9):
-                ws2.cell(row=r_n, column=c_n).border = border_grid
-
-        for col_i, w in {1:6, 2:13, 3:16, 4:11, 5:14, 6:12, 7:12, 8:16}.items():
-            ws2.column_dimensions[get_column_letter(col_i)].width = w
-        ws2.page_setup.orientation = ws2.ORIENTATION_PORTRAIT
-        ws2.page_setup.paperSize = ws2.PAPERSIZE_A4
-        ws2.sheet_properties.pageSetUpPr.fitToPage = True
-        ws2.page_setup.fitToWidth = 1
-        ws2.page_setup.fitToHeight = 1
-
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return buf.getvalue()
-
-
-# ==============================================================================
-# STREAMLIT UI
-# ==============================================================================
-st.title("🧾 Auto Tax Invoice Generator (2 Client Formats)")
-st.caption("Offline Master Excel download karein → Apna data update karein → Offline ya Streamlit dono par invoice generate karein.")
-
-with st.sidebar:
-    st.header("⚙️ Company & Tax Settings")
-    seller_cfg = {
-        "name": st.text_input("Company Name", "SAIKRUPA ENTERPRISES"),
-        "tagline": st.text_input("Tagline", "Water & Building Material Suppliers"),
-        "gstin": st.text_input("GSTIN", "27AZRPP3943M1ZH"),
-        "pan": st.text_input("PAN", "AZRPP3943M"),
-        "address": st.text_area("Address", "At. Khandwal, Post. Amane, Tal. Bhiwandi, Dist. Thane, Maharashtra", height=68),
-        "contact": st.text_input("Contact", "Dinesh Patil (9049855858 / 9881210811)"),
-        "bank": st.text_input("Bank & Branch", "HDFC Bank (Padgha Branch)"),
-        "acc_type": st.text_input("Account Type", "Current Account"),
-        "acc_no": st.text_input("Account No.", "50200032971042"),
-        "ifsc": st.text_input("IFSC Code", "HDFC0004696"),
+        if has_single_page:
+            ws_s.cell(row=r, column=14, value=f'=IF(AND(A{r}<>"",A{r}=\'Single-Page Tax Invoice\'!$L$7),COUNTIF($A$2:A{r},\'Single-Page Tax Invoice\'!$L$7),"")')
+            ws_s.cell(row=r, column=15, value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))')
+            ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Single-Page Tax Invoice\'!$L$7,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")')
+        elif has_two_formats:
+            ws_s.cell(row=r, column=14, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6),COUNTIF($A$2:A{r},\'Format_1_Consolidated\'!$L$6),"")')
+            ws_s.cell(row=r, column=15, value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))')
+            ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")')
+            ws_s.cell(row=r, column=17, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF($A$2:A{r},\'Format_2_Detailed\'!$F$6),"")')
+
+    # Define Calculated Column Formulas in Table XML so Excel 100% auto-fills on Row Insert!
+    calc_formulas: Dict[int, str] = {
+        12: 'IF(I2="","",ROUND(I2*J2,2))',
     }
-    col_t1, col_t2 = st.columns(2)
-    cgst_pct = col_t1.number_input("CGST (%)", min_value=0.0, max_value=28.0, value=2.5, step=0.5)
-    sgst_pct = col_t2.number_input("SGST (%)", min_value=0.0, max_value=28.0, value=2.5, step=0.5)
+    if has_single_page:
+        calc_formulas[14] = 'IF(AND(A2<>"",A2=\'Single-Page Tax Invoice\'!$L$7),COUNTIF($A$2:A2,\'Single-Page Tax Invoice\'!$L$7),"")'
+        calc_formulas[15] = 'IF(A2="","",A2&"|"&G2&"|"&TEXT(J2,"0.00"))'
+        calc_formulas[16] = f'IF(AND(A2<>"",A2=\'Single-Page Tax Invoice\'!$L$7,COUNTIF($O$2:O2,O2)=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")'
+    elif has_two_formats:
+        calc_formulas[14] = 'IF(AND(A2<>"",A2=\'Format_1_Consolidated\'!$L$6),COUNTIF($A$2:A2,\'Format_1_Consolidated\'!$L$6),"")'
+        calc_formulas[15] = 'IF(A2="","",A2&"|"&G2&"|"&TEXT(J2,"0.00"))'
+        calc_formulas[16] = f'IF(AND(A2<>"",A2=\'Format_1_Consolidated\'!$L$6,COUNTIF($O$2:O2,O2)=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")'
+        calc_formulas[17] = 'IF(AND(A2<>"",A2=\'Format_2_Detailed\'!$F$6),COUNTIF($A$2:A2,\'Format_2_Detailed\'!$F$6),"")'
+
+    last_col_letter = get_column_letter(len(full_sales_headers))
+    tab = Table(displayName="SalesDataTable", ref=f"A1:{last_col_letter}{last_data_row}")
+    tab.tableStyleInfo = TableStyleInfo(
+        name="TableStyleLight9", showFirstColumn=False, showLastColumn=False, showRowStripes=True, showColumnStripes=False
+    )
+    tab.tableColumns = [
+        TableColumn(
+            id=i,
+            name=h,
+            calculatedColumnFormula=TableFormula(attr_text=calc_formulas[i]) if i in calc_formulas else None,
+        )
+        for i, h in enumerate(full_sales_headers, start=1)
+    ]
+    ws_s.add_table(tab)
+
+    s_widths = [12, 14, 34, 14, 12, 16, 16, 10, 12, 13, 13, 18, 16, 16, 22, 16, 16]
+    for i, w in enumerate(s_widths[: len(full_sales_headers)], start=1):
+        ws_s.column_dimensions[get_column_letter(i)].width = w
+
+    # --- 2. Populate Party_Master ---
+    ws_p = wb["Party_Master"] if "Party_Master" in wb.sheetnames else wb.create_sheet("Party_Master")
+    if ws_p.max_row > 0:
+        ws_p.delete_rows(1, ws_p.max_row)
+    for c_idx, h in enumerate(PARTY_COLUMNS, start=1):
+        cell = ws_p.cell(row=1, column=c_idx, value=h)
+        cell.fill, cell.font = header_fill, header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_p.freeze_panes = "A2"
+
+    for idx, row in party_df.iterrows():
+        r = idx + 2
+        for c_idx, col_name in enumerate(PARTY_COLUMNS, start=1):
+            val = row[col_name]
+            ws_p.cell(row=r, column=c_idx, value=None if pd.isna(val) else val)
+            ws_p.cell(row=r, column=c_idx).border = border
+
+    p_widths = [34, 48, 48, 20, 16, 12]
+    for i, w in enumerate(p_widths, start=1):
+        ws_p.column_dimensions[get_column_letter(i)].width = w
+
+    # --- 3. Automate 'Single-Page Tax Invoice' (Auto-Expands beyond 22 trips!) ---
+    if has_single_page and not sales_df.empty:
+        first_inv = clean_invoice_no_val(sales_df.iloc[0]["Invoice No."])
+        max_trips = int(sales_df.groupby("Invoice No.").size().max())
+        automate_single_page_tax_invoice(wb["Single-Page Tax Invoice"], first_inv, R_REF, max_trips)
+
+    # --- 4. Populate Missing_Invoices ---
+    if not missing_df.empty:
+        ws_m = wb["Missing_Invoices"] if "Missing_Invoices" in wb.sheetnames else wb.create_sheet("Missing_Invoices")
+        if ws_m.max_row > 0:
+            ws_m.delete_rows(1, ws_m.max_row)
+        for c_idx, h in enumerate(MISSING_COLUMNS, start=1):
+            cell = ws_m.cell(row=1, column=c_idx, value=h)
+            cell.fill, cell.font = header_fill, header_font
+        for idx, row in missing_df.iterrows():
+            r = idx + 2
+            for c_idx, col_name in enumerate(MISSING_COLUMNS, start=1):
+                ws_m.cell(row=r, column=c_idx, value=row[col_name])
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+# ==========================================
+# SESSION STATE
+# ==========================================
+if "sales_df" not in st.session_state:
+    st.session_state.sales_df = pd.DataFrame(columns=SALES_COLUMNS)
+if "party_df" not in st.session_state:
+    st.session_state.party_df = pd.DataFrame(columns=PARTY_COLUMNS)
+if "skipped_df" not in st.session_state:
+    st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
+if "template_bytes" not in st.session_state:
+    if os.path.exists(DEFAULT_TEMPLATE_FILE):
+        with open(DEFAULT_TEMPLATE_FILE, "rb") as f:
+            st.session_state.template_bytes = f.read()
+        st.session_state.template_name = DEFAULT_TEMPLATE_FILE
+    else:
+        st.session_state.template_bytes = None
+        st.session_state.template_name = ""
+
+# ==========================================
+# SIDEBAR: TEMPLATE UPLOAD
+# ==========================================
+with st.sidebar:
+    st.header("1️⃣ Invoice Template")
+    with st.form("load_template_form", clear_on_submit=True):
+        tpl_file = st.file_uploader("Upload Excel Template (.xlsx)", type=["xlsx"])
+        load_existing_rows = st.checkbox("Template me purana data bhi saath rakhein", value=False)
+        tpl_clicked = st.form_submit_button("📥 Load Template", use_container_width=True)
+
+    if tpl_clicked and tpl_file is not None:
+        try:
+            raw_tpl = tpl_file.getvalue()
+            st.session_state.template_bytes = raw_tpl
+            st.session_state.template_name = tpl_file.name
+            if load_existing_rows:
+                xls = pd.ExcelFile(io.BytesIO(raw_tpl))
+                if "Sales_Data" in xls.sheet_names:
+                    s_df = pd.read_excel(xls, sheet_name="Sales_Data")
+                    for c in SALES_COLUMNS:
+                        if c not in s_df.columns:
+                            s_df[c] = None
+                    s_df = s_df[s_df["Invoice No."].notna()][SALES_COLUMNS]
+                    st.session_state.sales_df = s_df.reset_index(drop=True)
+                if "Party_Master" in xls.sheet_names:
+                    p_df = pd.read_excel(xls, sheet_name="Party_Master")
+                    for c in PARTY_COLUMNS:
+                        if c not in p_df.columns:
+                            p_df[c] = None
+                    p_df = p_df[p_df["Party Name"].notna()][PARTY_COLUMNS]
+                    st.session_state.party_df = p_df.reset_index(drop=True)
+            st.success(f"✅ Template `{tpl_file.name}` load ho gaya!")
+        except Exception as e:
+            st.error(f"Error: {e}")
+
+    if st.session_state.template_bytes is not None:
+        st.info(f"📄 Active Template: `{st.session_state.template_name}`")
 
     st.divider()
-    st.subheader("📄 Offline Master Excel")
-    sample_sales_dl, sample_party_dl = get_sample_dataframes()
-    offline_template_bytes = build_automated_excel(
-        df_sales=sample_sales_dl,
-        df_party=sample_party_dl,
-        selected_inv_f1=115,
-        selected_inv_f2=114,
-        seller=seller_cfg,
-        cgst_rate=cgst_pct,
-        sgst_rate=sgst_pct,
-        include_f1=True,
-        include_f2=True,
+    overwrite_duplicates = st.checkbox("Duplicate Invoice No. overwrite karein", value=False)
+    if st.button("🗑️ Clear Current Session Data", use_container_width=True):
+        st.session_state.sales_df = pd.DataFrame(columns=SALES_COLUMNS)
+        st.session_state.party_df = pd.DataFrame(columns=PARTY_COLUMNS)
+        st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
+        st.rerun()
+
+# ==========================================
+# MAIN AREA: UPLOAD PDFs
+# ==========================================
+st.subheader("2️⃣ Invoices PDF Upload Karein")
+upload_tab1, upload_tab2 = st.tabs(["🚀 Google Drive Link (Fastest)", "📁 Direct Upload (1–15 files)"])
+
+with upload_tab1:
+    with st.form("gdrive_form", clear_on_submit=True):
+        gdrive_url = st.text_input("Google Drive ZIP / PDF Link paste karein", placeholder="https://drive.google.com/file/d/xxxxxxxxxxxx/view?usp=sharing")
+        gdrive_clicked = st.form_submit_button("⚡ Fetch from Google Drive & Extract", type="primary", use_container_width=True)
+    if gdrive_clicked:
+        if not gdrive_url.strip():
+            st.error("Kripya Google Drive ka link paste karein.")
+        else:
+            try:
+                with st.spinner("Google Drive se file fetch ho rahi hai..."):
+                    pdf_items = download_from_gdrive(gdrive_url)
+                process_pdf_batch(pdf_items, overwrite_duplicates)
+            except Exception as e:
+                st.error(f"❌ Error: {e}")
+
+with upload_tab2:
+    with st.form("direct_upload_form", clear_on_submit=True):
+        uploaded_files = st.file_uploader("1 ZIP file ya kam PDFs select karein", type=["zip", "pdf"], accept_multiple_files=True)
+        direct_clicked = st.form_submit_button("⚡ Extract & Update Data", type="primary", use_container_width=True)
+    if direct_clicked and uploaded_files:
+        with st.spinner("Files unpack ho rahi hain..."):
+            pdf_items = extract_pdfs_from_uploads(uploaded_files)
+        process_pdf_batch(pdf_items, overwrite_duplicates)
+
+# ==========================================
+# PREVIEW & DOWNLOAD
+# ==========================================
+if not st.session_state.sales_df.empty:
+    st.divider()
+    missing_df = find_missing_invoices(st.session_state.sales_df, st.session_state.skipped_df)
+    if not missing_df.empty:
+        miss_list = missing_df["Missing / Expected Bill No"].dropna().astype(str).unique().tolist()
+        st.warning(f"⚠️ **Missing / Mismatch Invoices:** {', '.join(miss_list)}")
+    else:
+        st.success("✅ Koi bhi invoice number sequence me missing nahi hai!")
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total Invoices", st.session_state.sales_df["Invoice No."].nunique())
+    col2.metric("Total Trips", len(st.session_state.sales_df))
+    col3.metric("Total Parties", len(st.session_state.party_df))
+    col4.metric("Total Taxable (₹)", f"₹ {st.session_state.sales_df['Taxable Amount (₹)'].sum():,.2f}")
+
+    tab1, tab2, tab3 = st.tabs(["📊 Sales_Data", "🏢 Party_Master", "⚠️ Missing Invoices"])
+    with tab1:
+        st.dataframe(st.session_state.sales_df, use_container_width=True, hide_index=True)
+    with tab2:
+        st.dataframe(st.session_state.party_df, use_container_width=True, hide_index=True)
+    with tab3:
+        st.dataframe(missing_df, use_container_width=True, hide_index=True) if not missing_df.empty else st.write("No missing invoices found.")
+
+    excel_bytes = write_sales_and_party_to_workbook(
+        st.session_state.sales_df,
+        st.session_state.party_df,
+        missing_df,
+        st.session_state.template_bytes,
     )
     st.download_button(
-        label="⬇️ Download Offline Excel Master",
-        data=offline_template_bytes,
-        file_name="Saikrupa_Offline_Invoice_Master.xlsx",
+        label="⬇️ Download Automated Tax Invoice Excel (.xlsx)",
+        data=excel_bytes,
+        file_name=f"Saikrupa_Automated_Invoice_{datetime.now().strftime('%d%m%Y')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
         use_container_width=True,
     )
-
-    st.divider()
-    st.subheader("📥 Upload Updated Excel")
-    uploaded = st.file_uploader("Upload Sales Master Excel (.xlsx)", type=["xlsx"])
-    use_sample = st.checkbox("Use Pre-loaded Sample Data (Inv 114, 115, 116)", value=(uploaded is None))
-
-# Load Data
-try:
-    if uploaded is not None and not use_sample:
-        df_sales, df_party = load_uploaded_excel(uploaded)
-        st.success(f"Uploaded file loaded: {len(df_sales)} dispatch rows across {df_sales['Invoice No.'].nunique()} invoices.")
-    else:
-        df_sales, df_party = get_sample_dataframes()
-        if uploaded is None:
-            st.info("Showing sample data (Invoices 114, 115, 116). Sidebar se Offline Excel Master download karke apna data update karein.")
-except Exception as exc:
-    st.error(f"Excel read error: {exc}")
-    st.stop()
-
-inv_list = list(df_sales["Invoice No."].dropna().unique())
-if not inv_list:
-    st.warning("Sales sheet mein koi Invoice No. nahi mila.")
-    st.stop()
-
-# Controls Row
-c1, c2, c3 = st.columns([2, 3, 2])
-with c1:
-    selected_inv = st.selectbox("🔎 Select Invoice No.", options=inv_list, index=0)
-with c2:
-    format_choice = st.radio(
-        "📄 Invoice Format Preview",
-        ["Format 1: Consolidated + Dispatch", "Format 2: Trip-Wise Detailed"],
-        horizontal=True,
-    )
-with c3:
-    export_mode = st.selectbox(
-        "📦 Excel Export Sheets",
-        ["Both Formats (2 Sheets)", "Format 1 Only", "Format 2 Only"],
-    )
-
-# Filter Data for Selected Invoice
-inv_df = df_sales[df_sales["Invoice No."] == selected_inv].copy()
-inv_df["Amount (₹)"] = (inv_df["Qty (Ton)"] * inv_df["Rate (₹/Ton)"]).round(2)
-
-party_name = str(inv_df["Party Name"].iloc[0])
-inv_date = pd.to_datetime(inv_df["Invoice Date"].iloc[0], errors="coerce")
-inv_date_str = inv_date.strftime("%d/%m/%Y") if pd.notna(inv_date) else "-"
-valid_disp_dates = pd.to_datetime(inv_df["Dispatch Date"], errors="coerce").dropna()
-period_str = (
-    f"{valid_disp_dates.min().strftime('%d-%b-%Y')} to {valid_disp_dates.max().strftime('%d-%b-%Y')}"
-    if not valid_disp_dates.empty else "-"
-)
-
-party_match = df_party[df_party["Party Name"].astype(str).str.strip().str.upper() == party_name.upper()]
-party_addr = str(party_match["Billing Address"].iloc[0]) if not party_match.empty else "-"
-party_gst = str(party_match["GSTIN / PAN"].iloc[0]) if not party_match.empty else "-"
-
-grouped = (
-    inv_df.groupby(["Material / Metal", "HSN Code", "Rate (₹/Ton)"], sort=False, as_index=False)
-    .agg(Trips=("Qty (Ton)", "count"), Total_Qty=("Qty (Ton)", "sum"), Amount=("Amount (₹)", "sum"))
-)
-grouped["Total_Qty"] = grouped["Total_Qty"].round(2)
-grouped["Amount"] = (grouped["Total_Qty"] * grouped["Rate (₹/Ton)"]).round(2)
-
-taxable_total = round(float(grouped["Amount"].sum()), 2)
-cgst_amt = round(taxable_total * (cgst_pct / 100.0), 2)
-sgst_amt = round(taxable_total * (sgst_pct / 100.0), 2)
-grand_total = float(round(taxable_total + cgst_amt + sgst_amt, 0))
-round_off = round(grand_total - (taxable_total + cgst_amt + sgst_amt), 2)
-words_str = number_to_inr_words(grand_total)
-
-# Metrics Banner
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Party", party_name[:26] + ("..." if len(party_name) > 26 else ""))
-m2.metric("Total Trips", f"{len(inv_df)} Trips")
-m3.metric("Total Qty", f"{inv_df['Qty (Ton)'].sum():,.2f} Ton")
-m4.metric("Grand Total", f"₹ {grand_total:,.2f}")
-
-st.divider()
-
-st.markdown(f"**Billed To:** {party_name} &nbsp;|&nbsp; **GSTIN:** `{party_gst}` &nbsp;|&nbsp; **Invoice Date:** `{inv_date_str}` &nbsp;|&nbsp; **Period:** `{period_str}`")
-st.caption(f"Address: {party_addr}")
-
-if format_choice == "Format 1: Consolidated + Dispatch":
-    st.subheader("1️⃣ Consolidated Material Summary (Unique Product + Rate)")
-    disp_grp = grouped.copy()
-    disp_grp.insert(0, "Sr.", range(1, len(disp_grp) + 1))
-    disp_grp.columns = ["Sr.", "Material / Product", "HSN Code", "Rate (₹/Ton)", "Trips", "Total Qty (Ton)", "Amount (₹)"]
-    disp_grp = disp_grp[["Sr.", "Material / Product", "Trips", "HSN Code", "Total Qty (Ton)", "Rate (₹/Ton)", "Amount (₹)"]]
-    st.dataframe(disp_grp, use_container_width=True, hide_index=True)
-
-    st.subheader("2️⃣ Trip-Wise Dispatch & Challan Details")
-    disp_trips = inv_df[["Dispatch Date", "Challan No.", "Vehicle No.", "Material / Metal", "Qty (Ton)", "Royalty Brass"]].copy()
-    disp_trips.insert(0, "Sr.", range(1, len(disp_trips) + 1))
-    disp_trips["Dispatch Date"] = pd.to_datetime(disp_trips["Dispatch Date"], errors="coerce").dt.strftime("%d-%b-%y").fillna("")
-    st.dataframe(disp_trips, use_container_width=True, hide_index=True)
-else:
-    st.subheader("📋 Trip-Wise Detailed Tax Invoice")
-    disp_f2 = inv_df[["Dispatch Date", "Vehicle No.", "Challan No.", "Material / Metal", "Qty (Ton)", "Rate (₹/Ton)", "Amount (₹)"]].copy()
-    disp_f2.insert(0, "Sr.", range(1, len(disp_f2) + 1))
-    disp_f2["Dispatch Date"] = pd.to_datetime(disp_f2["Dispatch Date"], errors="coerce").dt.strftime("%d-%b-%y").fillna("")
-    st.dataframe(disp_f2, use_container_width=True, hide_index=True)
-
-t_col1, t_col2 = st.columns([3, 2])
-with t_col1:
-    st.info(f"**Amount in Words:** {words_str}")
-with t_col2:
-    tax_summary_df = pd.DataFrame([
-        ("Taxable / Gross Total", f"₹ {taxable_total:,.2f}"),
-        (f"CGST @ {cgst_pct}%", f"₹ {cgst_amt:,.2f}"),
-        (f"SGST @ {sgst_pct}%", f"₹ {sgst_amt:,.2f}"),
-        ("Round Off", f"₹ {round_off:,.2f}"),
-        ("Grand Total", f"₹ {grand_total:,.2f}"),
-    ], columns=["Particulars", "Amount"])
-    st.table(tax_summary_df)
-
-st.divider()
-inc_f1 = export_mode in ("Both Formats (2 Sheets)", "Format 1 Only")
-inc_f2 = export_mode in ("Both Formats (2 Sheets)", "Format 2 Only")
-
-excel_bytes = build_automated_excel(
-    df_sales=df_sales,
-    df_party=df_party,
-    selected_inv_f1=selected_inv,
-    selected_inv_f2=selected_inv,
-    seller=seller_cfg,
-    cgst_rate=cgst_pct,
-    sgst_rate=sgst_pct,
-    include_f1=inc_f1,
-    include_f2=inc_f2,
-)
-
-st.download_button(
-    label=f"⬇️ Download Automated Formula-Driven Excel (Invoice #{selected_inv})",
-    data=excel_bytes,
-    file_name=f"Auto_Tax_Invoice_{selected_inv}.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    type="primary",
-    use_container_width=True,
-)
