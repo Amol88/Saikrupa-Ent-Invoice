@@ -21,7 +21,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Fixed 20-Row Single-Page Fit (40 Trips) • 50-50 Split • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
+st.caption("Auto Amount-in-Words • Fixed 20-Row Single-Page Fit (40 Trips) • 50-50 Split • 10,000 Rows Auto-Fill Table")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -634,6 +634,27 @@ def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> p
     return pd.DataFrame(out)[MISSING_COLUMNS] if out else pd.DataFrame(columns=MISSING_COLUMNS)
 
 
+def build_inr_words_formula(cell_ref: str) -> str:
+    """Pure Excel formula (No VBA) to convert Indian Rupees (up to 99 Crore) into Words."""
+    def two_digit(pos: int, label: str) -> str:
+        d1 = f'VALUE(MID(TEXT(INT({cell_ref}),"000000000"),{pos},1))'
+        d2 = f'VALUE(MID(TEXT(INT({cell_ref}),"000000000"),{pos+1},1))'
+        pair = f'VALUE(MID(TEXT(INT({cell_ref}),"000000000"),{pos},2))'
+        ones = '"","One","Two","Three","Four","Five","Six","Seven","Eight","Nine"'
+        teens = '"Ten","Eleven","Twelve","Thirteen","Fourteen","Fifteen","Sixteen","Seventeen","Eighteen","Nineteen"'
+        tens = '"","","Twenty","Thirty","Forty","Fifty","Sixty","Seventy","Eighty","Ninety"'
+        words = f'IF({pair}=0,"",IF({pair}<10,CHOOSE({d2}+1,{ones}),IF({pair}<20,CHOOSE({d2}+1,{teens}),CHOOSE({d1}+1,{tens})&IF({d2}>0," "&CHOOSE({d2}+1,{ones}),""))))'
+        return f'IF({pair}>0,{words}&" {label} ","")' if label else words
+
+    crore = two_digit(1, "Crore")
+    lakh = two_digit(3, "Lakh")
+    thousand = two_digit(5, "Thousand")
+    h_digit = f'VALUE(MID(TEXT(INT({cell_ref}),"000000000"),7,1))'
+    hundred = f'IF({h_digit}>0,CHOOSE({h_digit}+1,"","One","Two","Three","Four","Five","Six","Seven","Eight","Nine")&" Hundred ","")'
+    last_two = two_digit(8, "")
+    return f'=IF(OR({cell_ref}="",{cell_ref}=0),"","Rupees "&TRIM({crore}&{lakh}&{thousand}&{hundred}&{last_two})&" Only")'
+
+
 def automate_single_page_tax_invoice(
     ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22, exact_mode: bool = False
 ):
@@ -641,7 +662,7 @@ def automate_single_page_tax_invoice(
     - Fixed 20 rows (40 trips capacity) in Master mode; exact rows (capped at 20) in Single Invoice mode
     - 50-50 split between Left & Right tables
     - Auto-hides borders on blank rows via Conditional Formatting
-    - Never displays 00-Jan-00 for blank dates
+    - Auto Amount-in-Words (Pure Excel Formula, No VBA)
     - Enforces 1-Page Fit-to-Page print setup
     """
     R = max(max_sales_row, 10005)
@@ -801,7 +822,7 @@ def automate_single_page_tax_invoice(
         FormulaRule(formula=['$I26=""'], border=no_border, fill=white_fill),
     )
 
-    # Auto GST & Grand Total at shifted footer rows
+    # Auto GST, Grand Total & Amount in Words at shifted footer rows
     state_lookup = 'LOWER(TRIM(IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"Maharashtra")))'
     ws_inv[f"M{f_row}"] = "=N22"
     ws_inv[f"I{f_row+1}"] = f'=IF({state_lookup}="maharashtra","Add: CGST @ 2.5%","Add: IGST @ 5%")'
@@ -810,7 +831,8 @@ def automate_single_page_tax_invoice(
     ws_inv[f"M{f_row+2}"] = f'=IF({state_lookup}="maharashtra",ROUND(M{f_row}*0.025,2),0)'
     ws_inv[f"M{f_row+3}"] = f"=ROUND(SUM(M{f_row}:M{f_row+2}),0)-SUM(M{f_row}:M{f_row+2})"
     ws_inv[f"M{f_row+4}"] = f"=ROUND(SUM(M{f_row}:M{f_row+2}),0)"
-    ws_inv[f"A{f_row+1}"] = ""
+    ws_inv[f"A{f_row+1}"] = build_inr_words_formula(f"M{f_row+4}")
+    ws_inv[f"A{f_row+1}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
 
 def write_sales_and_party_to_workbook(
