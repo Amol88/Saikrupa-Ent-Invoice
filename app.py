@@ -20,7 +20,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Auto-Expanding 50-50 Trip Dispatch (40–100+ Trips) • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
+st.caption("Single-Page Auto-Fit • Exact 50-50 Trip Split • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -634,8 +634,8 @@ def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> p
 
 def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22):
     """
-    Auto-expands Trip-Wise Dispatch rows dynamically (min 20 rows = 40 trips)
-    and splits trips 50-50 evenly between Left & Right tables.
+    Expands Trip-Wise Dispatch rows to EXACTLY what the data needs (no extra blank rows),
+    splits trips 50-50 evenly between Left & Right tables, and enforces 1-Page Fit-to-Page printing.
     """
     R = max(max_sales_row, 10005)
     yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
@@ -650,7 +650,7 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
 
     curr_dispatch_rows = max(11, curr_footer_row - 27)
     last_disp_row = 25 + curr_dispatch_rows
-    needed_rows = max(20, math.ceil(max_trips_in_data / 2) + 5)
+    needed_rows = max(11, math.ceil(max_trips_in_data / 2))
     extra_rows = max(0, needed_rows - curr_dispatch_rows)
 
     if extra_rows > 0:
@@ -690,8 +690,13 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
     num_dispatch_rows = curr_dispatch_rows + extra_rows
     f_row = curr_footer_row + extra_rows
 
-    # Update Print Area & widen Amount columns slightly to prevent ###########
+    # Single-Page Fit-to-Page Print Setup & widen Amount columns slightly
     ws_inv.print_area = f"A1:O{f_row + 10}"
+    ws_inv.sheet_properties.pageSetUpPr.fitToPage = True
+    ws_inv.page_setup.fitToWidth = 1
+    ws_inv.page_setup.fitToHeight = 1
+    ws_inv.page_setup.orientation = ws_inv.ORIENTATION_PORTRAIT
+
     if (ws_inv.column_dimensions["N"].width or 0) < 12:
         ws_inv.column_dimensions["N"].width = 12
     if (ws_inv.column_dimensions["O"].width or 0) < 12:
