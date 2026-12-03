@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import gdown
 import openpyxl
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableColumn, TableFormula, TableStyleInfo
@@ -20,7 +21,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Single-Page Auto-Fit • Exact 50-50 Trip Split • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
+st.caption("Auto-Match Blank Borders • Exact Single-Invoice Download • 50-50 Trip Split • 10,000 Rows Auto-Fill Table")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -388,7 +389,7 @@ def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tupl
                     "rate": rate_val,
                 })
 
-    # 6. Extract Page 2+ Challan / Dispatch Table (even if Date/Challan/Vehicle missing)
+    # 6. Extract Page 2+ Challan / Dispatch Table
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -423,10 +424,11 @@ def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tupl
                     "rate": summary_rates.get(metal_norm, 0.0),
                 })
 
+    # Never mix summary rows into dispatch rows when dispatch rows exist!
     if p2_dispatch_rows:
         final_trips = p2_dispatch_rows
     elif p1_dispatch_rows:
-        final_trips = p1_summary_rows + p1_dispatch_rows
+        final_trips = p1_dispatch_rows
     else:
         final_trips = p1_summary_rows
 
@@ -632,10 +634,14 @@ def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> p
     return pd.DataFrame(out)[MISSING_COLUMNS] if out else pd.DataFrame(columns=MISSING_COLUMNS)
 
 
-def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22):
+def automate_single_page_tax_invoice(
+    ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22, exact_mode: bool = False
+):
     """
-    Expands Trip-Wise Dispatch rows to EXACTLY what the data needs (no extra blank rows),
-    splits trips 50-50 evenly between Left & Right tables, and enforces 1-Page Fit-to-Page printing.
+    - Exact 50-50 split between Left & Right tables
+    - Auto-hides borders on blank rows via Conditional Formatting
+    - Never displays 00-Jan-00 for blank dates
+    - Enforces 1-Page Fit-to-Page print setup
     """
     R = max(max_sales_row, 10005)
     yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
@@ -650,7 +656,9 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
 
     curr_dispatch_rows = max(11, curr_footer_row - 27)
     last_disp_row = 25 + curr_dispatch_rows
-    needed_rows = max(11, math.ceil(max_trips_in_data / 2))
+    needed_rows = max(1, math.ceil(max_trips_in_data / 2) + (1 if exact_mode else 0))
+    if not exact_mode:
+        needed_rows = max(11, needed_rows)
     extra_rows = max(0, needed_rows - curr_dispatch_rows)
 
     if extra_rows > 0:
@@ -688,9 +696,10 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
             )
 
     num_dispatch_rows = curr_dispatch_rows + extra_rows
+    end_disp_row = 25 + num_dispatch_rows
     f_row = curr_footer_row + extra_rows
 
-    # Single-Page Fit-to-Page Print Setup & widen Amount columns slightly
+    # Single-Page Fit-to-Page Print Setup & widen Amount columns
     ws_inv.print_area = f"A1:O{f_row + 10}"
     ws_inv.sheet_properties.pageSetUpPr.fitToPage = True
     ws_inv.page_setup.fitToWidth = 1
@@ -751,7 +760,7 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
     ws_inv["K22"] = "=SUM(K13:K21)"
     ws_inv["N22"] = "=SUM(N13:N21)"
 
-    # Dynamic Trip-Wise Dispatch Details (Auto 50-50 Split between Left & Right Tables)
+    # Dynamic Trip-Wise Dispatch Details (Auto 50-50 Split + Zero 00-Jan-00)
     total_cnt = f"COUNTIF(Sales_Data!$A$2:$A${R},$L$7)"
     half_cnt = f"ROUNDUP({total_cnt}/2,0)"
 
@@ -761,10 +770,10 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
 
         # Left Table: 1 to Half
         ws_inv[f"A{row}"] = f'=IF({k}<={half_cnt},{k},"")'
-        ws_inv[f"B{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"B{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
         ws_inv[f"B{row}"].number_format = "dd-mmm-yy"
         ws_inv[f"C{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
-        ws_inv[f"D{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"D{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$F$2:$F${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
         ws_inv[f"E{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"F{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"F{row}"].number_format = "#,##0.00"
@@ -772,14 +781,26 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
 
         # Right Table: (Half + 1) to Total
         ws_inv[f"I{row}"] = f'=IF({half_cnt}+{k}<={total_cnt},{half_cnt}+{k},"")'
-        ws_inv[f"J{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"J{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
         ws_inv[f"J{row}"].number_format = "dd-mmm-yy"
         ws_inv[f"K{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
-        ws_inv[f"L{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"L{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$F$2:$F${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
         ws_inv[f"M{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"N{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"N{row}"].number_format = "#,##0.00"
         ws_inv[f"O{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
+
+    # Auto-Hide Borders & Fill on Blank Dispatch Rows using Conditional Formatting
+    no_border = Border(left=Side(style=None), right=Side(style=None), top=Side(style=None), bottom=Side(style=None))
+    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+    ws_inv.conditional_formatting.add(
+        f"A26:G{end_disp_row}",
+        FormulaRule(formula=['$A26=""'], border=no_border, fill=white_fill),
+    )
+    ws_inv.conditional_formatting.add(
+        f"I26:O{end_disp_row}",
+        FormulaRule(formula=['$I26=""'], border=no_border, fill=white_fill),
+    )
 
     # Auto GST & Grand Total at shifted footer rows
     state_lookup = 'LOWER(TRIM(IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"Maharashtra")))'
@@ -798,6 +819,7 @@ def write_sales_and_party_to_workbook(
     party_df: pd.DataFrame,
     missing_df: pd.DataFrame,
     template_bytes: Optional[bytes],
+    selected_invoice=None,
 ) -> bytes:
     if template_bytes:
         wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
@@ -815,7 +837,7 @@ def write_sales_and_party_to_workbook(
     thin = Side(style="thin", color="D9D9D9")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    # --- 1. Populate Sales_Data (10,000 Rows + Calculated Table Columns for Auto-Fill on Insert) ---
+    # --- 1. Populate Sales_Data ---
     ws_s = wb["Sales_Data"] if "Sales_Data" in wb.sheetnames else wb.create_sheet("Sales_Data")
     ws_s._tables.clear()
     if ws_s.max_row > 0:
@@ -836,11 +858,11 @@ def write_sales_and_party_to_workbook(
         cell.alignment = Alignment(horizontal="center", vertical="center")
     ws_s.freeze_panes = "A2"
 
-    total_rows_target = max(len(sales_df) + 1000, 10000)
+    exact_mode = selected_invoice is not None
+    total_rows_target = (len(sales_df) + 20) if exact_mode else max(len(sales_df) + 1000, 10000)
     last_data_row = total_rows_target + 1
     R_REF = last_data_row + 5
 
-    # Write extracted PDF rows
     for idx, row in sales_df.iterrows():
         r = idx + 2
         inv_val = clean_invoice_no_val(row["Invoice No."])
@@ -865,7 +887,6 @@ def write_sales_and_party_to_workbook(
         ws_s.cell(row=r, column=11, value=None if pd.isna(royalty) or royalty == "" else royalty)
         ws_s.cell(row=r, column=13, value=None if pd.isna(row["Remarks"]) or row["Remarks"] == "" else row["Remarks"])
 
-    # Fill live insert-safe formulas for ALL rows from Row 2 to Row 10001
     for r in range(2, last_data_row + 1):
         c_amt = ws_s.cell(row=r, column=12, value=f'=IF(I{r}="","",ROUND(I{r}*J{r},2))')
         c_amt.number_format = "#,##0.00"
@@ -880,10 +901,7 @@ def write_sales_and_party_to_workbook(
             ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")')
             ws_s.cell(row=r, column=17, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF($A$2:A{r},\'Format_2_Detailed\'!$F$6),"")')
 
-    # Calculated Column Formulas in Table XML for 100% Auto-Fill on Row Insert
-    calc_formulas: Dict[int, str] = {
-        12: 'IF(I2="","",ROUND(I2*J2,2))',
-    }
+    calc_formulas: Dict[int, str] = {12: 'IF(I2="","",ROUND(I2*J2,2))'}
     if has_single_page:
         calc_formulas[14] = 'IF(AND(A2<>"",A2=\'Single-Page Tax Invoice\'!$L$7),COUNTIF($A$2:A2,\'Single-Page Tax Invoice\'!$L$7),"")'
         calc_formulas[15] = 'IF(A2="","",A2&"|"&G2&"|"&TEXT(J2,"0.00"))'
@@ -936,12 +954,17 @@ def write_sales_and_party_to_workbook(
 
     # --- 3. Automate 'Single-Page Tax Invoice' ---
     if has_single_page and not sales_df.empty:
-        first_inv = clean_invoice_no_val(sales_df.iloc[0]["Invoice No."])
-        max_trips = int(sales_df.groupby("Invoice No.").size().max())
-        automate_single_page_tax_invoice(wb["Single-Page Tax Invoice"], first_inv, R_REF, max_trips)
+        if exact_mode:
+            target_inv = clean_invoice_no_val(selected_invoice)
+            trips_count = int((sales_df["Invoice No."].astype(str).str.strip() == str(target_inv).strip()).sum())
+            automate_single_page_tax_invoice(wb["Single-Page Tax Invoice"], target_inv, R_REF, trips_count, exact_mode=True)
+        else:
+            first_inv = clean_invoice_no_val(sales_df.iloc[0]["Invoice No."])
+            max_trips = int(sales_df.groupby("Invoice No.").size().max())
+            automate_single_page_tax_invoice(wb["Single-Page Tax Invoice"], first_inv, R_REF, max_trips, exact_mode=False)
 
     # --- 4. Populate Missing_Invoices ---
-    if not missing_df.empty:
+    if not exact_mode and not missing_df.empty:
         ws_m = wb["Missing_Invoices"] if "Missing_Invoices" in wb.sheetnames else wb.create_sheet("Missing_Invoices")
         if ws_m.max_row > 0:
             ws_m.delete_rows(1, ws_m.max_row)
@@ -1078,17 +1101,42 @@ if not st.session_state.sales_df.empty:
     with tab3:
         st.dataframe(missing_df, use_container_width=True, hide_index=True) if not missing_df.empty else st.write("No missing invoices found.")
 
-    excel_bytes = write_sales_and_party_to_workbook(
-        st.session_state.sales_df,
-        st.session_state.party_df,
-        missing_df,
-        st.session_state.template_bytes,
-    )
-    st.download_button(
-        label="⬇️ Download Automated Tax Invoice Excel (.xlsx)",
-        data=excel_bytes,
-        file_name=f"Saikrupa_Automated_Invoice_{datetime.now().strftime('%d%m%Y')}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-        use_container_width=True,
-    )
+    st.divider()
+    dl_col1, dl_col2 = st.columns(2)
+
+    with dl_col1:
+        st.markdown("#### 📦 Master Automated Excel (All Invoices)")
+        master_bytes = write_sales_and_party_to_workbook(
+            st.session_state.sales_df,
+            st.session_state.party_df,
+            missing_df,
+            st.session_state.template_bytes,
+        )
+        st.download_button(
+            label="⬇️ Download Master Auto-Invoice Excel (.xlsx)",
+            data=master_bytes,
+            file_name=f"Saikrupa_Master_Auto_Invoice_{datetime.now().strftime('%d%m%Y')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+        )
+
+    with dl_col2:
+        st.markdown("#### 🎯 Single Invoice Download (Exact Rows + 1)")
+        inv_list = st.session_state.sales_df["Invoice No."].dropna().unique().tolist()
+        sel_inv = st.selectbox("Invoice No. select karein", inv_list, label_visibility="collapsed")
+        if sel_inv is not None:
+            single_bytes = write_sales_and_party_to_workbook(
+                st.session_state.sales_df,
+                st.session_state.party_df,
+                missing_df,
+                st.session_state.template_bytes,
+                selected_invoice=sel_inv,
+            )
+            st.download_button(
+                label=f"⬇️ Download Invoice #{sel_inv} (Exact Rows)",
+                data=single_bytes,
+                file_name=f"Saikrupa_Invoice_{sel_inv}_{datetime.now().strftime('%d%m%Y')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
