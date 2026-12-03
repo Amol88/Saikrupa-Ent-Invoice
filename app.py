@@ -20,7 +20,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Auto-Expanding Trip Dispatch (40–100+ Trips) • 10,000 Rows Table with Auto-Fill on Insert • Zero #REF! Errors")
+st.caption("Auto-Expanding 50-50 Trip Dispatch (40–100+ Trips) • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -634,13 +634,13 @@ def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> p
 
 def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22):
     """
-    Auto-expands Trip-Wise Dispatch rows dynamically (minimum 20 rows = 40 trips,
-    and expands further if any invoice has 40, 60, 80+ trips) and shifts footer merges cleanly.
+    Auto-expands Trip-Wise Dispatch rows dynamically (min 20 rows = 40 trips)
+    and splits trips 50-50 evenly between Left & Right tables.
     """
     R = max(max_sales_row, 10005)
     yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
-    # Dynamically detect where the footer currently starts (works even if re-uploading an expanded file)
+    # Dynamically detect where the footer currently starts
     curr_footer_row = 38
     for r_scan in range(26, ws_inv.max_row + 1):
         val_a = str(ws_inv.cell(r_scan, 1).value or "").upper()
@@ -648,13 +648,13 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
             curr_footer_row = r_scan
             break
 
-    curr_dispatch_rows = max(11, curr_footer_row - 27)  # Row 26 to (curr_footer_row - 2)
-    last_disp_row = 25 + curr_dispatch_rows             # Normally Row 36
-    needed_rows = max(20, math.ceil(max_trips_in_data / 2) + 5)  # Min 40 trips capacity
+    curr_dispatch_rows = max(11, curr_footer_row - 27)
+    last_disp_row = 25 + curr_dispatch_rows
+    needed_rows = max(20, math.ceil(max_trips_in_data / 2) + 5)
     extra_rows = max(0, needed_rows - curr_dispatch_rows)
 
     if extra_rows > 0:
-        insert_at = last_disp_row + 1  # Normally Row 37
+        insert_at = last_disp_row + 1
         footer_merges = [
             (m.min_row, m.min_col, m.max_row, m.max_col)
             for m in list(ws_inv.merged_cells.ranges)
@@ -690,8 +690,12 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
     num_dispatch_rows = curr_dispatch_rows + extra_rows
     f_row = curr_footer_row + extra_rows
 
-    # Update Print Area so expanded invoice prints cleanly
+    # Update Print Area & widen Amount columns slightly to prevent ###########
     ws_inv.print_area = f"A1:O{f_row + 10}"
+    if (ws_inv.column_dimensions["N"].width or 0) < 12:
+        ws_inv.column_dimensions["N"].width = 12
+    if (ws_inv.column_dimensions["O"].width or 0) < 12:
+        ws_inv.column_dimensions["O"].width = 12
 
     # Input Cell L7 (Invoice No.)
     ws_inv["L7"] = first_inv_no
@@ -742,11 +746,16 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
     ws_inv["K22"] = "=SUM(K13:K21)"
     ws_inv["N22"] = "=SUM(N13:N21)"
 
-    # Dynamic Trip-Wise Dispatch Details (Left: 1..N, Right: N+1..2N)
+    # Dynamic Trip-Wise Dispatch Details (Auto 50-50 Split between Left & Right Tables)
+    total_cnt = f"COUNTIF(Sales_Data!$A$2:$A${R},$L$7)"
+    half_cnt = f"ROUNDUP({total_cnt}/2,0)"
+
     for offset in range(num_dispatch_rows):
         row = 26 + offset
-        t_left = offset + 1
-        ws_inv[f"A{row}"] = f'=IF({t_left}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_left},"")'
+        k = offset + 1
+
+        # Left Table: 1 to Half
+        ws_inv[f"A{row}"] = f'=IF({k}<={half_cnt},{k},"")'
         ws_inv[f"B{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"B{row}"].number_format = "dd-mmm-yy"
         ws_inv[f"C{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
@@ -756,8 +765,8 @@ def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int, m
         ws_inv[f"F{row}"].number_format = "#,##0.00"
         ws_inv[f"G{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
 
-        t_right = offset + 1 + num_dispatch_rows
-        ws_inv[f"I{row}"] = f'=IF({t_right}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_right},"")'
+        # Right Table: (Half + 1) to Total
+        ws_inv[f"I{row}"] = f'=IF({half_cnt}+{k}<={total_cnt},{half_cnt}+{k},"")'
         ws_inv[f"J{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
         ws_inv[f"J{row}"].number_format = "dd-mmm-yy"
         ws_inv[f"K{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
@@ -866,7 +875,7 @@ def write_sales_and_party_to_workbook(
             ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:INDEX($P$1:$P${R_REF},ROW()-1))+1,"")')
             ws_s.cell(row=r, column=17, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF($A$2:A{r},\'Format_2_Detailed\'!$F$6),"")')
 
-    # Define Calculated Column Formulas in Table XML so Excel 100% auto-fills on Row Insert!
+    # Calculated Column Formulas in Table XML for 100% Auto-Fill on Row Insert
     calc_formulas: Dict[int, str] = {
         12: 'IF(I2="","",ROUND(I2*J2,2))',
     }
@@ -920,7 +929,7 @@ def write_sales_and_party_to_workbook(
     for i, w in enumerate(p_widths, start=1):
         ws_p.column_dimensions[get_column_letter(i)].width = w
 
-    # --- 3. Automate 'Single-Page Tax Invoice' (Auto-Expands beyond 22 trips!) ---
+    # --- 3. Automate 'Single-Page Tax Invoice' ---
     if has_single_page and not sales_df.empty:
         first_inv = clean_invoice_no_val(sales_df.iloc[0]["Invoice No."])
         max_trips = int(sales_df.groupby("Invoice No.").size().max())
