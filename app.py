@@ -21,7 +21,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Auto-Match Blank Borders • Exact Single-Invoice Download • 50-50 Trip Split • 10,000 Rows Auto-Fill Table")
+st.caption("Fixed 20-Row Single-Page Fit (40 Trips) • 50-50 Split • 10,000 Rows Auto-Fill Table • Zero #REF! Errors")
 
 DEFAULT_TEMPLATE_FILE = "Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx"
 
@@ -424,7 +424,7 @@ def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tupl
                     "rate": summary_rates.get(metal_norm, 0.0),
                 })
 
-    # Never mix summary rows into dispatch rows when dispatch rows exist!
+    # Never mix summary rows into dispatch rows when dispatch rows exist
     if p2_dispatch_rows:
         final_trips = p2_dispatch_rows
     elif p1_dispatch_rows:
@@ -638,7 +638,8 @@ def automate_single_page_tax_invoice(
     ws_inv, first_inv_no, max_sales_row: int, max_trips_in_data: int = 22, exact_mode: bool = False
 ):
     """
-    - Exact 50-50 split between Left & Right tables
+    - Fixed 20 rows (40 trips capacity) in Master mode; exact rows (capped at 20) in Single Invoice mode
+    - 50-50 split between Left & Right tables
     - Auto-hides borders on blank rows via Conditional Formatting
     - Never displays 00-Jan-00 for blank dates
     - Enforces 1-Page Fit-to-Page print setup
@@ -656,9 +657,7 @@ def automate_single_page_tax_invoice(
 
     curr_dispatch_rows = max(11, curr_footer_row - 27)
     last_disp_row = 25 + curr_dispatch_rows
-    needed_rows = max(1, math.ceil(max_trips_in_data / 2) + (1 if exact_mode else 0))
-    if not exact_mode:
-        needed_rows = max(11, needed_rows)
+    needed_rows = min(20, max(1, math.ceil(max_trips_in_data / 2))) if exact_mode else 20
     extra_rows = max(0, needed_rows - curr_dispatch_rows)
 
     if extra_rows > 0:
@@ -1122,7 +1121,7 @@ if not st.session_state.sales_df.empty:
         )
 
     with dl_col2:
-        st.markdown("#### 🎯 Single Invoice Download (Exact Rows + 1)")
+        st.markdown("#### 🎯 Single Invoice Download (Exact Rows)")
         inv_list = st.session_state.sales_df["Invoice No."].dropna().unique().tolist()
         sel_inv = st.selectbox("Invoice No. select karein", inv_list, label_visibility="collapsed")
         if sel_inv is not None:
